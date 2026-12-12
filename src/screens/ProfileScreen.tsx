@@ -4,7 +4,6 @@
  * Shows tabs for Tweets/Replies/Highlights/Media/Likes on all profiles
  */
 
-import { useKeyboard } from "@opentui/react";
 import { useState, useCallback, useEffect, useMemo } from "react";
 
 import type { XClient } from "@/api/client";
@@ -18,10 +17,12 @@ import {
   type ProfileTab,
 } from "@/experiments/use-profile-query";
 import { useUserActions } from "@/experiments/use-user-actions";
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 import { colors } from "@/lib/colors";
 import { formatCount } from "@/lib/format";
-import { openInBrowser, previewImageUrl } from "@/lib/media";
+import { openInBrowser } from "@/lib/media";
 import { extractMentions, renderTextWithMentions } from "@/lib/text";
+import { useMediaViewer } from "@/modals/MediaViewer";
 
 /**
  * Tab configuration for profile navigation
@@ -250,10 +251,10 @@ export function ProfileScreen({
     setIsCollapsed(index > 0);
   }, []);
 
-  // Handle keyboard shortcuts
-  useKeyboard((key) => {
-    if (!focused) return;
+  const { open } = useMediaViewer();
 
+  // Handle keyboard shortcuts
+  useFocusedKeyboard(focused, (key) => {
     // Handle mentions mode navigation
     if (mentionsMode && hasMentions) {
       // Exit mentions mode with escape or h
@@ -295,17 +296,19 @@ export function ProfileScreen({
         setRefreshKey((k) => k + 1);
         break;
       case "a":
-        // Open avatar/profile photo in Quick Look
-        if (user?.profileImageUrl) {
-          previewImageUrl(user.profileImageUrl, `profile_${user.username}`);
+      case "v": {
+        const avatar = key.name === "a";
+        const url = avatar ? user?.profileImageUrl : user?.bannerImageUrl;
+        if (user && url) {
+          const id = avatar ? "profile" : "banner";
+          open({
+            items: [{ id, url, type: "photo" }],
+            label: `@${user.username} · ${id}`,
+            tweetId: `${id}_${user.id}`,
+          });
         }
         break;
-      case "v":
-        // View banner image in Quick Look
-        if (user?.bannerImageUrl) {
-          previewImageUrl(user.bannerImageUrl, `banner_${user.username}`);
-        }
-        break;
+      }
       case "w":
         // Open website in browser
         if (user?.websiteUrl) {
@@ -676,6 +679,7 @@ export function ProfileScreen({
     { key: "h/Esc", label: "back" },
     { key: "j/k", label: "nav" },
     { key: "←/→", label: "tabs" },
+    { key: "i", label: "media" },
     { key: "l", label: "like" },
     { key: "b", label: "bkmk" },
     {
@@ -766,7 +770,8 @@ export function ProfileScreen({
       ) : displayPosts.length > 0 ? (
         <PostList
           posts={displayPosts}
-          focused={focused}
+          focused={focused && !mentionsMode}
+          gToTop
           onPostSelect={onPostSelect}
           onSelectedIndexChange={handleSelectedIndexChange}
           onLike={onLike}

@@ -9,14 +9,17 @@
 
 import type { ScrollBoxRenderable } from "@opentui/core";
 
-import { useKeyboard } from "@opentui/react";
 import { useState, useRef, useEffect, useMemo } from "react";
 
 import type { TweetData } from "@/api/types";
 
 import { Footer, type Keybinding } from "@/components/Footer";
+import { PostMedia } from "@/components/PostMedia";
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 import { colors } from "@/lib/colors";
 import { formatRelativeTime, truncateText } from "@/lib/format";
+import { revealCard } from "@/lib/scroll";
+import { useMediaViewer } from "@/modals/MediaViewer";
 
 const SELECTED_BG = "#2a2a3e";
 
@@ -79,20 +82,13 @@ export function buildThreadTree(
   // Find root candidates (tweets with no parent in our set, or the explicit root)
   const roots: ThreadNode[] = [];
 
-  // Build parent-child relationships
-  for (const tweet of tweets) {
-    const node = map.get(tweet.id);
-    if (!node) continue;
-
-    if (tweet.inReplyToStatusId && map.has(tweet.inReplyToStatusId)) {
-      // Has parent in our set - add as child
-      const parent = map.get(tweet.inReplyToStatusId);
-      if (parent) {
-        parent.children.push(node);
-        node.depth = parent.depth + 1;
-      }
+  // Never attach the focal post underneath one of its own descendants.
+  for (const node of map.values()) {
+    const { id, inReplyToStatusId } = node.tweet;
+    const parent = inReplyToStatusId && map.get(inReplyToStatusId);
+    if (parent && id !== rootId && parent !== node) {
+      parent.children.push(node);
     } else {
-      // No parent in set - this is a root
       roots.push(node);
     }
   }
@@ -106,8 +102,13 @@ export function buildThreadTree(
     });
   }
 
-  // Return the root that matches rootId, or first root
-  return map.get(rootId) ?? roots[0] ?? null;
+  const root = map.get(rootId) ?? roots[0];
+  if (!root) return null;
+  // Depth is determined by the ancestry, regardless of the API's order.
+  for (const node of flattenTree(root)) {
+    for (const child of node.children) child.depth = node.depth + 1;
+  }
+  return root;
 }
 
 /**
@@ -174,6 +175,9 @@ function CompactPostCard({
       </box>
       <box style={{ paddingLeft: prefix.length + 2 }}>
         <text fg={isFocused ? "#ffffff" : "#cccccc"}>{truncatedText}</text>
+      </box>
+      <box paddingLeft={prefix.length + 2}>
+        <PostMedia post={tweet} mode="compact" />
       </box>
       {/* Stats line for focused tweet */}
       {isFocused && (
@@ -307,8 +311,9 @@ export function ThreadViewPrototype({
     const scrollbox = scrollRef.current;
     if (!scrollbox) return;
 
-    // Only restore when gaining focus (not losing)
-    if (!wasFocused.current && focused && savedScrollTop.current > 0) {
+    if (wasFocused.current && !focused) {
+      savedScrollTop.current = scrollbox.scrollTop;
+    } else if (!wasFocused.current && focused && savedScrollTop.current > 0) {
       scrollbox.scrollTo(savedScrollTop.current);
     }
 
@@ -327,6 +332,7 @@ export function ThreadViewPrototype({
     [treeState]
   );
 
+  const { viewPost } = useMediaViewer();
   const selectedNode = flatNodes[selectedIndex];
   const selectedId = selectedNode?.tweet.id ?? null;
 
@@ -335,76 +341,15 @@ export function ThreadViewPrototype({
     const scrollbox = scrollRef.current;
     if (!scrollbox || !selectedNode || flatNodes.length === 0) return;
 
-    const targetId = getNodeId(selectedNode.tweet.id);
-
-    // Recursive search for nested elements
-    const findChildById = (
-      children: {
-        id?: string;
-        y: number;
-        height: number;
-        getChildren?: () => unknown[];
-      }[],
-      id: string
-    ): { y: number; height: number } | null => {
-      for (const child of children) {
-        if (child.id === id) {
-          return child;
-        }
-        if (typeof child.getChildren === "function") {
-          const nested = child.getChildren() as typeof children;
-          const found = findChildById(nested, id);
-          if (found) return found;
-        }
-      }
-      return null;
-    };
-
-    const children = scrollbox.getChildren() as {
-      id?: string;
-      y: number;
-      height: number;
-      getChildren?: () => unknown[];
-    }[];
-    const target = findChildById(children, targetId);
-    if (!target) return;
-
-    // Calculate position relative to scrollbox viewport
-    const relativeY = target.y - scrollbox.y;
-    const viewportHeight = scrollbox.viewport.height;
-
-    // Scroll margins (vim-style scrolloff)
-    const topMargin = Math.max(1, Math.floor(viewportHeight / 10));
-    const bottomMargin = Math.max(4, Math.floor(viewportHeight / 3));
-
-    // First item: scroll to top
     if (selectedIndex === 0) {
       scrollbox.scrollTo(0);
-      return;
-    }
-
-    // Last item: scroll to bottom
-    if (selectedIndex === flatNodes.length - 1) {
-      scrollbox.scrollTo(scrollbox.scrollHeight);
-      return;
-    }
-
-    // Keep element visible with margins
-    if (relativeY + target.height > viewportHeight - bottomMargin) {
-      // Element below viewport - scroll down
-      scrollbox.scrollBy(
-        relativeY + target.height - viewportHeight + bottomMargin
-      );
-    } else if (relativeY < topMargin) {
-      // Element above viewport - scroll up
-      scrollbox.scrollBy(relativeY - topMargin);
+    } else {
+      revealCard(scrollbox, getNodeId(selectedNode.tweet.id));
     }
   }, [selectedIndex, selectedNode, flatNodes.length]);
 
   // Keyboard navigation - simplified: j/k nav, Enter select, h/Esc back
-  useKeyboard((key) => {
-    if (!focused) return;
-
+  useFocusedKeyboard(focused, (key) => {
     switch (key.name) {
       case "escape":
       case "h":
@@ -412,8 +357,12 @@ export function ThreadViewPrototype({
         onBack?.();
         break;
 
+      case "i":
+        viewPost(selectedNode?.tweet ?? focusedTweet);
+        break;
       case "j":
       case "down":
+        key.preventDefault();
         if (selectedIndex < flatNodes.length - 1) {
           setSelectedIndex((prev) => prev + 1);
         }
@@ -421,6 +370,7 @@ export function ThreadViewPrototype({
 
       case "k":
       case "up":
+        key.preventDefault();
         if (selectedIndex > 0) {
           setSelectedIndex((prev) => prev - 1);
         }
@@ -460,6 +410,7 @@ export function ThreadViewPrototype({
   const footerBindings: Keybinding[] = [
     { key: "j/k", label: "nav" },
     { key: "Enter", label: "view" },
+    { key: "i", label: "media" },
     { key: "h/Esc", label: "back" },
   ];
 
@@ -491,6 +442,7 @@ export function ThreadViewPrototype({
           <box style={{ marginTop: 1 }}>
             <text fg="#ffffff">{focusedTweet.text}</text>
           </box>
+          <PostMedia post={focusedTweet} />
           <box style={{ marginTop: 1 }}>
             <text fg={colors.muted}>
               {focusedTweet.replyCount ?? 0} replies ·{" "}

@@ -97,6 +97,9 @@ function isNetworkError(error: string): boolean {
     lowerError.includes("econnrefused") ||
     lowerError.includes("econnreset") ||
     lowerError.includes("etimedout") ||
+    lowerError.includes("timeout") ||
+    lowerError.includes("timed out") ||
+    lowerError.includes("abort") ||
     lowerError.includes("fetch failed") ||
     lowerError.includes("socket")
   );

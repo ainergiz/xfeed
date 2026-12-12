@@ -1,10 +1,11 @@
 /**
  * Vim-style list navigation hook
- * Provides j/k navigation, g/G jump to top/bottom, Enter/u to select
+ * Provides j/k navigation, Home/End jump to top/bottom, Enter/u to select
  */
 
-import { useKeyboard } from "@opentui/react";
 import { useState, useCallback } from "react";
+
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 
 export interface UseListNavigationOptions {
   /** Total number of items in the list */
@@ -13,6 +14,8 @@ export interface UseListNavigationOptions {
   onSelect?: (index: number) => void;
   /** Whether this component should handle keyboard input */
   enabled?: boolean;
+  /** Main screens reserve lowercase g for the URL dialog. */
+  gToTop?: boolean;
 }
 
 export interface UseListNavigationResult {
@@ -34,6 +37,7 @@ export function useListNavigation({
   itemCount,
   onSelect,
   enabled = true,
+  gToTop = true,
 }: UseListNavigationOptions): UseListNavigationResult {
   const [selectedIndex, setSelectedIndex] = useState(0);
 
@@ -74,24 +78,31 @@ export function useListNavigation({
     [clampIndex]
   );
 
-  useKeyboard((key) => {
-    if (!enabled || itemCount === 0) return;
-
+  useFocusedKeyboard(enabled && itemCount > 0, (key) => {
     switch (key.name) {
       case "j":
       case "down":
+        key.preventDefault();
         moveDown();
         break;
       case "k":
       case "up":
+        key.preventDefault();
         moveUp();
         break;
       case "g":
-        // g = top, G (shift+g) = bottom
-        // OpenTUI reports shift+g as "G" (uppercase)
+        if (!key.shift && !gToTop) break;
+        key.preventDefault();
+        if (key.shift) jumpToBottom();
+        else jumpToTop();
+        break;
+      case "home":
+        key.preventDefault();
         jumpToTop();
         break;
       case "G":
+      case "end":
+        key.preventDefault();
         jumpToBottom();
         break;
       case "return":

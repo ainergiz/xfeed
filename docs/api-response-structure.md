@@ -1,203 +1,42 @@
-# X GraphQL API Response Structure
+# Reading X responses
 
-> **Note**: X's GraphQL API is undocumented and unofficial. This documentation is based on reverse-engineering from the [steipete/bird](https://github.com/steipete/bird) project and observing real API responses.
+The X client lives in [src/api](../src/api). It builds on the MIT-licensed Bird client and runs independently of the archived project. See [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES).
 
-## Overview
+## Entry points
 
-X's web client uses an internal GraphQL API at `https://x.com/i/api/graphql/{queryId}/{operationName}`. Query IDs rotate periodically, requiring runtime refresh logic.
+- [client.ts](../src/api/client.ts) requests signed-in data. The home, bookmark and profile tabs share the request, retry and post-mapping code.
+- [public-page.ts](../src/api/public-page.ts) reads the initial data embedded in public X pages for `--preview`. It reconstructs the URL from a validated handle and optional numeric post ID. It only decodes JSON strings. It never runs the page scripts or supplies session cookies.
+- [page.ts](../src/api/page.ts) decodes the initial Relay results. A shared post link may redirect once to the same post on x.com. The page reader accepts at most 4 MiB of HTML.
+- [timeline.ts](../src/api/timeline.ts) reads single entries, replacement entries, and conversation modules. It preserves grouping for nested reply previews. A repeated bottom cursor ends pagination.
+- [posts.ts](../src/api/posts.ts) maps both response formats to the same [TweetData](../src/api/types.ts). Unknown or unavailable posts are skipped. The original post owns the text, media, and action target of a repost. The reposting account is in `repostedBy`.
 
-## Tweet Response Structure
+## Field mapping
 
-When fetching tweets (timeline, search, tweet detail), the response contains nested `GraphqlTweetResult` objects:
+| Value | Current X web responses | Older responses |
+| --- | --- | --- |
+| Timeline item | `content.content.tweet_results.result` | `content.itemContent.tweet_results.result` |
+| Focal post | `tweet_result_by_rest_id.result` | `tweetResult.result` or conversation entries |
+| Body | `details.full_text` | `legacy.full_text` |
+| Date | `details.created_at_ms` | `legacy.created_at` |
+| Counts | `counts` | `legacy` |
+| Author | `core.user_results.result.core` | `core.user_results.result.legacy` |
+| Parent | `reply_to_results.rest_id` | `legacy.in_reply_to_status_id_str` |
+| Links and mentions | `url_entities`, `mention_entities` | `legacy.entities` |
+| Photos and video posters | `media_entities2` | `legacy.extended_entities.media`, then `legacy.entities.media` |
+| Profile images | `avatar.image_url`, `banner.image_url` | `legacy.profile_image_url_https`, `legacy.profile_banner_url` |
 
-```typescript
-interface GraphqlTweetResult {
-  __typename?: string;           // "Tweet" or "TweetWithVisibilityResults"
-  rest_id?: string;              // Tweet ID
+Article and long-post bodies take precedence over the short text. Visibility wrappers can place the post under `result.tweet`. A quoted post follows the same mapping, up to the configured quote depth. The default depth is one.
 
-  legacy?: {
-    full_text?: string;          // Tweet text (up to 280 chars)
-    created_at?: string;         // "Wed Oct 10 20:19:24 +0000 2018"
-    reply_count?: number;
-    retweet_count?: number;
-    favorite_count?: number;     // Like count
-    quote_count?: number;        // NOT EXTRACTED
-    bookmark_count?: number;     // NOT EXTRACTED
-    conversation_id_str?: string;
-    in_reply_to_status_id_str?: string | null;
+## Images
 
-    // User interaction state
-    favorited?: boolean;         // Is liked by current user (EXTRACTED)
-    bookmarked?: boolean;        // Is bookmarked by current user (EXTRACTED)
-    retweeted?: boolean;         // Is retweeted by current user (NOT EXTRACTED)
+[media.ts](../src/api/media.ts) preserves dimensions, author descriptions, sensitivity flags, and the available MP4 variants. An article cover can supply a preview when a post has no attachments. [images.ts](../src/lib/images.ts) builds image CDN requests, rejects redirects, and limits each preview to 8 MiB and 16 million pixels. The renderer receives encoded bytes. This keeps arbitrary file paths from a response out of OpenTUI's image loader.
 
-    // Media (NOT EXTRACTED)
-    extended_entities?: {
-      media?: Array<{
-        type: "photo" | "video" | "animated_gif";
-        media_url_https: string;
-        video_info?: {
-          variants: Array<{
-            bitrate?: number;
-            content_type: string;
-            url: string;
-          }>;
-        };
-      }>;
-    };
+## Query identifiers
 
-    // Entities (NOT EXTRACTED)
-    entities?: {
-      urls?: Array<{ expanded_url: string; display_url: string }>;
-      user_mentions?: Array<{ screen_name: string }>;
-      hashtags?: Array<{ text: string }>;
-    };
-  };
+X rotates operation IDs. [runtime-query-ids.ts](../src/api/runtime-query-ids.ts) checks the public entry modules and their direct static imports for known operation names. It recognizes legacy export objects and Relay descriptors. A partial update keeps existing IDs. The cache is stored at `~/.config/xfeed/query-ids-cache.json` and can be relocated using `XFEED_QUERY_IDS_CACHE`. Signed-out pages may omit account-only operations. Bundled IDs remain available in [query-ids.ts](../src/api/query-ids.ts) and [query-ids.json](../src/api/query-ids.json).
 
-  core?: {
-    user_results?: {
-      result?: {
-        __typename?: string;     // "User"
-        rest_id?: string;        // User ID
-        legacy?: {
-          screen_name?: string;  // @handle
-          name?: string;         // Display name
-          profile_image_url_https?: string;  // NOT EXTRACTED
-          verified?: boolean;    // NOT EXTRACTED
-        };
-        is_blue_verified?: boolean;  // NOT EXTRACTED
-      };
-    };
-  };
+If every known ID for a read returns HTTP 404, the signed-in client can use the initial data from the corresponding X page. It distinguishes For You and Following by operation name. A first page never replaces a requested cursor page. IDs obtained from a signed-in page stay in memory for that client. Access denials and rate limits stop the request.
 
-  // Long tweets (> 280 chars)
-  note_tweet?: {
-    note_tweet_results?: {
-      result?: {
-        text?: string;
-        richtext?: { text?: string };
-      };
-    };
-  };
+## Testing changes
 
-  // Articles (long-form content)
-  article?: {
-    article_results?: {
-      result?: {
-        title?: string;
-        plain_text?: string;
-      };
-    };
-  };
-
-  // Quoted tweet - SAME STRUCTURE, recursively nested
-  quoted_status_result?: {
-    result?: GraphqlTweetResult;
-  };
-
-  // Visibility wrapper (some tweets wrapped in this)
-  tweet?: GraphqlTweetResult;
-
-  // View count (NOT EXTRACTED)
-  views?: {
-    count?: string;  // Note: string, not number
-  };
-}
-```
-
-## What We Extract
-
-Currently extracted into `TweetData`:
-
-| Field | Source | Extracted |
-|-------|--------|-----------|
-| `id` | `rest_id` | Yes |
-| `text` | `legacy.full_text` / `note_tweet` / `article` | Yes |
-| `createdAt` | `legacy.created_at` | Yes |
-| `replyCount` | `legacy.reply_count` | Yes |
-| `retweetCount` | `legacy.retweet_count` | Yes |
-| `likeCount` | `legacy.favorite_count` | Yes |
-| `conversationId` | `legacy.conversation_id_str` | Yes |
-| `inReplyToStatusId` | `legacy.in_reply_to_status_id_str` | Yes |
-| `author.username` | `core.user_results.result.legacy.screen_name` | Yes |
-| `author.name` | `core.user_results.result.legacy.name` | Yes |
-| `authorId` | `core.user_results.result.rest_id` | Yes |
-| `quotedTweet` | `quoted_status_result.result` (recursive) | Yes |
-| `favorited` | `legacy.favorited` | Yes |
-| `bookmarked` | `legacy.bookmarked` | Yes |
-
-## Not Yet Extracted
-
-Could be added in future:
-
-- `views.count` - View count
-- `legacy.quote_count` - Quote count
-- `legacy.bookmark_count` - Bookmark count
-- `legacy.retweeted` - User retweet state
-- `legacy.extended_entities.media` - Photos, videos, GIFs
-- `legacy.entities` - URLs, mentions, hashtags
-- `core.user_results.result.legacy.profile_image_url_https` - Avatar
-- `core.user_results.result.is_blue_verified` - Verification status
-
-## Quoted Tweets
-
-Quoted tweets are nested inline in `quoted_status_result.result`. No additional API call is needed - the data comes in the same response as the parent tweet.
-
-The `quoteDepth` option controls parsing depth:
-- `0` - Don't parse quoted tweets
-- `1` - Parse one level (default)
-- `2+` - Parse nested quotes (quote of a quote)
-
-### Visibility Wrapper
-
-Sometimes X wraps tweets in a visibility container:
-
-```json
-{
-  "quoted_status_result": {
-    "result": {
-      "__typename": "TweetWithVisibilityResults",
-      "tweet": { /* actual tweet data */ }
-    }
-  }
-}
-```
-
-The `unwrapTweetResult()` function handles this by checking for the `tweet` field.
-
-## Timeline Response Structure
-
-Timeline endpoints (`HomeTimeline`, `HomeLatestTimeline`) return:
-
-```typescript
-{
-  data: {
-    home: {
-      home_timeline_urt: {
-        instructions: Array<{
-          entries?: Array<{
-            entryId: string;
-            content: {
-              // Tweet entry
-              itemContent?: {
-                tweet_results: {
-                  result: GraphqlTweetResult;
-                };
-              };
-              // OR cursor entry
-              cursorType?: "Top" | "Bottom";
-              value?: string;  // Pagination cursor
-            };
-          }>;
-        }>;
-      };
-    };
-  };
-}
-```
-
-## References
-
-- [steipete/bird](https://github.com/steipete/bird) - Reference implementation
-- [fa0311/TwitterInternalAPIDocument](https://github.com/fa0311/TwitterInternalAPIDocument) - Community API docs
-- Browser DevTools → Network tab → filter "graphql" for live inspection
+Add a minimal fixture to [posts.test.ts](../src/api/posts.test.ts), [page.test.ts](../src/api/page.test.ts) or [client.test.ts](../src/api/client.test.ts). Use invented account and post data. Keep session cookies, raw account responses, and full web bundles out of the repo. Run `bun run test` for the isolated API, UI, and authentication suites.

@@ -1,5 +1,3 @@
-import { useDialog, useDialogState } from "@opentui-ui/dialog/react";
-import { ToasterRenderable, toast } from "@opentui-ui/toast";
 import { useKeyboard, useRenderer } from "@opentui/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -13,12 +11,10 @@ import type {
 
 import { Footer } from "@/components/Footer";
 import { Header } from "@/components/Header";
+import { useToasts } from "@/components/Toast";
 import { clearBrowserPreference } from "@/config/loader";
-import {
-  QueryProvider,
-  TimelineScreenExperimental,
-  useBookmarkMutation,
-} from "@/experiments";
+import { useDialog, useDialogOpen } from "@/contexts/DialogContext";
+import { TimelineScreenExperimental, useBookmarkMutation } from "@/experiments";
 import { useActions } from "@/hooks/useActions";
 import { useAnnotations } from "@/hooks/useAnnotations";
 import { useNavigation } from "@/hooks/useNavigation";
@@ -90,19 +86,7 @@ interface AppProps {
   user: UserData;
 }
 
-/**
- * App wrapper that provides QueryProvider context
- * The actual app content is in AppContent which can use TanStack Query hooks
- */
 export function App({ client, user }: AppProps) {
-  return (
-    <QueryProvider>
-      <AppContent client={client} user={user} />
-    </QueryProvider>
-  );
-}
-
-function AppContent({ client, user }: AppProps) {
   const renderer = useRenderer();
   const { currentView, navigate, goBack, isMainView } = useNavigation<View>({
     initialView: "timeline",
@@ -115,32 +99,10 @@ function AppContent({ client, user }: AppProps) {
   const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
   const [showFooter, setShowFooter] = useState(true);
 
-  // Dialog system (@opentui-ui/dialog)
   const dialog = useDialog();
-  const isDialogOpen = useDialogState((s) => s.isOpen);
+  const isDialogOpen = useDialogOpen();
 
-  // Toast system (@opentui-ui/toast) - top-right position
-  useEffect(() => {
-    const toaster = new ToasterRenderable(renderer, {
-      position: "top-right",
-      stackingMode: "stack",
-      visibleToasts: 5,
-      offset: { top: 1, right: 1 },
-      toastOptions: {
-        duration: 3000,
-        style: {
-          backgroundColor: "#1e1e2e",
-          foregroundColor: "#cdd6f4",
-          borderColor: "#313244",
-          mutedColor: "#6c7086",
-        },
-        success: { style: { borderColor: "#a6e3a1" } },
-        error: { style: { borderColor: "#f38ba8" } },
-      },
-    });
-    renderer.root.add(toaster);
-    return () => toaster.destroy();
-  }, [renderer]);
+  const { notify, toasts } = useToasts();
 
   // Set up session expired callback
   useEffect(() => {
@@ -152,7 +114,6 @@ function AppContent({ client, user }: AppProps) {
             dialogId={ctx.dialogId}
           />
         ),
-        unstyled: true,
       });
     });
   }, [client, dialog]);
@@ -164,15 +125,15 @@ function AppContent({ client, user }: AppProps) {
   // TanStack Query mutation for bookmark operations with optimistic updates
   const bookmarkMutation = useBookmarkMutation({
     client,
-    onSuccess: (message) => toast.success(message),
-    onError: (error) => toast.error(error),
+    onSuccess: (message) => notify("success", message),
+    onError: (error) => notify("error", error),
   });
 
   // Actions hook for like/bookmark mutations
   const { toggleLike, toggleBookmark, getState, initState } = useActions({
     client,
-    onError: (error) => toast.error(error),
-    onSuccess: (message) => toast.success(message),
+    onError: (error) => notify("error", error),
+    onSuccess: (message) => notify("success", message),
     bookmarkMutation,
     currentFolderId: selectedBookmarkFolder?.id,
   });
@@ -279,7 +240,7 @@ function AppContent({ client, user }: AppProps) {
 
       // Prevent circular navigation (tweet already in stack)
       if (postStack.some((p) => p.id === quotedTweet.id)) {
-        toast.info("Already viewing this tweet");
+        notify("info", "Already viewing this tweet");
         return;
       }
 
@@ -297,13 +258,13 @@ function AppContent({ client, user }: AppProps) {
           // Push to navigation history to keep stacks in sync with handleBackFromDetail
           navigate("post-detail");
         } else {
-          toast.error(result.error || "Could not load quoted tweet");
+          notify("error", result.error || "Could not load quoted tweet");
         }
       } finally {
         setIsLoadingQuote(false);
       }
     },
-    [client, initState, isLoadingQuote, navigate, postStack]
+    [notify, client, initState, isLoadingQuote, navigate, postStack]
   );
 
   // Navigate to parent tweet (fetch full data and push to stack, or go back if already in stack)
@@ -336,13 +297,13 @@ function AppContent({ client, user }: AppProps) {
           );
           navigate("post-detail");
         } else {
-          toast.error(result.error || "Could not load parent tweet");
+          notify("error", result.error || "Could not load parent tweet");
         }
       } finally {
         setIsLoadingParent(false);
       }
     },
-    [client, goBack, initState, isLoadingParent, navigate, postStack]
+    [notify, client, goBack, initState, isLoadingParent, navigate, postStack]
   );
 
   // Return from post detail to previous view
@@ -407,7 +368,6 @@ function AppContent({ client, user }: AppProps) {
           dialogId={ctx.dialogId}
         />
       ),
-      unstyled: true,
     });
 
     // undefined means dismissed
@@ -419,11 +379,11 @@ function AppContent({ client, user }: AppProps) {
     );
 
     if (moveResult.success) {
-      toast.success(`Moved to "${result.folderName}"`);
+      notify("success", `Moved to "${result.folderName}"`);
     } else {
-      toast.error(moveResult.error);
+      notify("error", moveResult.error);
     }
-  }, [client, selectedPost, dialog]);
+  }, [notify, client, selectedPost, dialog]);
 
   // Open annotation editor for a tweet
   const handleAnnotate = useCallback(
@@ -440,7 +400,6 @@ function AppContent({ client, user }: AppProps) {
             dialogId={ctx.dialogId}
           />
         ),
-        unstyled: true,
       });
 
       // undefined means dismissed
@@ -448,15 +407,16 @@ function AppContent({ client, user }: AppProps) {
 
       if (result.action === "delete") {
         deleteAnnotation(tweetId);
-        toast.success("Annotation deleted");
+        notify("success", "Annotation deleted");
       } else if (result.action === "save" && result.text) {
         setAnnotation(tweetId, result.text);
-        toast.success(
+        notify(
+          "success",
           existingAnnotation ? "Annotation updated" : "Annotation saved"
         );
       }
     },
-    [dialog, getAnnotation, setAnnotation, deleteAnnotation]
+    [notify, dialog, getAnnotation, setAnnotation, deleteAnnotation]
   );
 
   // Handler for annotating the currently selected post (from PostDetailScreen)
@@ -486,7 +446,6 @@ function AppContent({ client, user }: AppProps) {
           dialogId={ctx.dialogId}
         />
       ),
-      unstyled: true,
     });
 
     // undefined means dismissed, don't change selection
@@ -512,14 +471,13 @@ function AppContent({ client, user }: AppProps) {
           dialogId={ctx.dialogId}
         />
       ),
-      unstyled: true,
     });
 
     // undefined means dismissed
     if (name) {
-      toast.success(`Created folder "${name}"`);
+      notify("success", `Created folder "${name}"`);
     }
-  }, [client, dialog]);
+  }, [notify, client, dialog]);
 
   // Edit current bookmark folder
   const handleEditBookmarkFolder = useCallback(async () => {
@@ -546,14 +504,13 @@ function AppContent({ client, user }: AppProps) {
           dialogId={ctx.dialogId}
         />
       ),
-      unstyled: true,
     });
 
     // undefined means dismissed
     if (name) {
-      toast.success(`Renamed folder to "${name}"`);
+      notify("success", `Renamed folder to "${name}"`);
     }
-  }, [client, selectedBookmarkFolder, dialog]);
+  }, [notify, client, selectedBookmarkFolder, dialog]);
 
   // Delete current bookmark folder
   const handleDeleteBookmarkFolder = useCallback(async () => {
@@ -568,7 +525,10 @@ function AppContent({ client, user }: AppProps) {
               selectedBookmarkFolder.id
             );
             if (result.success) {
-              toast.success(`Deleted folder "${selectedBookmarkFolder.name}"`);
+              notify(
+                "success",
+                `Deleted folder "${selectedBookmarkFolder.name}"`
+              );
               setSelectedBookmarkFolder(null);
             } else {
               throw new Error(result.error);
@@ -579,12 +539,11 @@ function AppContent({ client, user }: AppProps) {
           dialogId={ctx.dialogId}
         />
       ),
-      unstyled: true,
     });
 
     // Dialog was dismissed without confirming
     if (!confirmed) return;
-  }, [client, selectedBookmarkFolder, dialog]);
+  }, [notify, client, selectedBookmarkFolder, dialog]);
 
   // Handle notification select - navigate to tweet detail or profile based on type
   const handleNotificationSelect = useCallback(
@@ -636,7 +595,6 @@ function AppContent({ client, user }: AppProps) {
             dialogId={ctx.dialogId}
           />
         ),
-        unstyled: true,
       })
       .then((choice) => {
         if (choice === "logout") {
@@ -696,7 +654,7 @@ function AppContent({ client, user }: AppProps) {
         if (text) {
           copyToClipboard(text).then((result) => {
             if (result.success) {
-              toast.success("Copied to clipboard");
+              notify("success", "Copied to clipboard");
             }
           });
           return;
@@ -791,7 +749,7 @@ function AppContent({ client, user }: AppProps) {
     }
 
     // Open URL navigation modal with 'g' (go to)
-    if (key.name === "g") {
+    if (key.name === "g" && !key.shift) {
       handleUrlNavigationOpen();
     }
   });
@@ -825,14 +783,14 @@ function AppContent({ client, user }: AppProps) {
       <box
         style={{
           flexGrow: 1,
-          // Hide during splash but keep mounted
-          height: showSplash ? 0 : undefined,
-          overflow: showSplash ? "hidden" : undefined,
+          flexBasis: 0,
+          minHeight: 0,
+          overflow: "hidden",
         }}
       >
         {/* TanStack Query experiment: TimelineScreenExperimental */}
         <box
-          visible={currentView === "timeline"}
+          visible={!showSplash && currentView === "timeline"}
           style={{
             flexGrow: 1,
             height: "100%",
@@ -890,7 +848,7 @@ function AppContent({ client, user }: AppProps) {
             <ThreadScreen
               client={client}
               tweet={threadRootTweet}
-              focused={currentView === "thread"}
+              focused={currentView === "thread" && !isDialogOpen}
               onBack={handleBackFromThread}
               onSelectTweet={handlePostSelectFromThread}
               showFooter={showFooter}
@@ -911,7 +869,7 @@ function AppContent({ client, user }: AppProps) {
               client={client}
               username={profileUsername}
               currentUser={user}
-              focused={currentView === "profile"}
+              focused={currentView === "profile" && !isDialogOpen}
               onBack={handleBackFromProfile}
               onPostSelect={handlePostSelectFromProfile}
               onProfileOpen={handleProfileOpen}
@@ -975,6 +933,7 @@ function AppContent({ client, user }: AppProps) {
       </box>
 
       {!showSplash && isMainView && <Footer visible={showFooter} />}
+      {toasts}
     </box>
   );
 }

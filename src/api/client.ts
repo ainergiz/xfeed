@@ -16,8 +16,6 @@ import type {
   CurrentUserResult,
   GetTweetResult,
   GraphqlTweetResult,
-  MediaItem,
-  MentionEntity,
   NotificationData,
   NotificationIcon,
   NotificationInstruction,
@@ -30,15 +28,34 @@ import type {
   TweetResult,
   XClientOptions,
   UploadMediaResult,
-  UrlEntity,
   UserData,
 } from "./types";
 
+import { extractMedia } from "./media";
+import { PageError, pageResults, readPage, type Page } from "./page";
 import {
+  firstText,
+  extractArticleText,
+  mapTweetResult,
+  parseTweetsFromInstructions,
+} from "./posts";
+import { mapProfile, type ProfileResponse } from "./profile";
+import {
+  ALTERNATE_QUERY_IDS,
   QUERY_IDS,
   runtimeQueryIds,
   TARGET_QUERY_ID_OPERATIONS,
 } from "./query-ids";
+import {
+  bottomCursor,
+  findTweet,
+  tweetGroups,
+  unwrapTweet,
+  timelineInstructions,
+  type TimelineData,
+  type TimelineOperation,
+  type TimelineInstruction,
+} from "./timeline";
 
 const X_API_BASE = "https://x.com/i/api/graphql";
 const X_GRAPHQL_POST_URL = "https://x.com/i/api/graphql";
@@ -58,6 +75,14 @@ const SETTINGS_SCREEN_NAME_REGEX = /"screen_name":"([^"]+)"/;
 const SETTINGS_USER_ID_REGEX = /"user_id"\s*:\s*"(\d+)"/;
 const SETTINGS_NAME_REGEX = /"name":"([^"\\]*(?:\\.[^"\\]*)*)"/;
 
+interface TweetDetailData {
+  tweetResult?: { result?: GraphqlTweetResult };
+  tweet_result_by_rest_id?: { result?: GraphqlTweetResult };
+  threaded_conversation_with_injections_v2?: {
+    instructions?: TimelineInstruction[];
+  };
+}
+
 export class XClient {
   private authToken: string;
   private ct0: string;
@@ -72,6 +97,7 @@ export class XClient {
   private transactionInitPromise?: Promise<void>;
   private onSessionExpired?: () => void;
   private sessionExpiredFired = false;
+  private readonly pageQueryIds = new Map<OperationName, string>();
 
   constructor(options: XClientOptions) {
     if (!options.cookies.authToken || !options.cookies.ct0) {
@@ -85,7 +111,7 @@ export class XClient {
     this.userAgent =
       options.userAgent ||
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-    this.timeoutMs = options.timeoutMs;
+    this.timeoutMs = options.timeoutMs ?? 15_000;
     this.quoteDepth = this.normalizeQuoteDepth(options.quoteDepth);
     this.clientUuid = randomUUID();
     this.clientDeviceId = randomUUID();
@@ -130,8 +156,43 @@ export class XClient {
   }
 
   private async getQueryId(operationName: OperationName): Promise<string> {
-    const cached = await runtimeQueryIds.getQueryId(operationName);
+    const cached =
+      this.pageQueryIds.get(operationName) ??
+      (await runtimeQueryIds.getQueryId(operationName));
     return cached ?? QUERY_IDS[operationName];
+  }
+
+  /** Only after all known read IDs return 404, try X's own first page.
+   * Session pages and their operation IDs stay in memory, per client. */
+  private async readFallbackPage(page: Page) {
+    try {
+      const html = await readPage(page, {
+        cookie: this.cookieHeader,
+        userAgent: this.userAgent,
+      });
+      const results = [...pageResults(html)];
+      for (const { operation, queryId } of results) {
+        if (
+          queryId &&
+          (operation === "HomeTimeline" ||
+            operation === "HomeLatestTimeline" ||
+            operation === "Bookmarks" ||
+            operation === "TweetDetail" ||
+            operation === "UserByScreenName")
+        ) {
+          this.pageQueryIds.set(operation, queryId);
+        }
+      }
+      return { results };
+    } catch (error) {
+      if (
+        error instanceof PageError &&
+        [401, 403, 429].includes(error.status)
+      ) {
+        return { results: [], error: error.message };
+      }
+      return { results: [] };
+    }
   }
 
   private async refreshQueryIds(): Promise<void> {
@@ -174,45 +235,12 @@ export class XClient {
       return fetch(url, init);
     }
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeoutMs);
-    try {
-      return await fetch(url, { ...init, signal: controller.signal });
-    } finally {
-      clearTimeout(timeoutId);
-    }
-  }
-
-  private findTweetInInstructions(
-    instructions:
-      | Array<{
-          entries?: Array<{
-            content?: {
-              itemContent?: {
-                tweet_results?: {
-                  result?: GraphqlTweetResult;
-                };
-              };
-            };
-          }>;
-        }>
-      | undefined,
-    tweetId: string
-  ) {
-    if (!instructions) {
-      return undefined;
-    }
-
-    for (const instruction of instructions) {
-      for (const entry of instruction.entries || []) {
-        const result = entry.content?.itemContent?.tweet_results?.result;
-        if (result?.rest_id === tweetId) {
-          return result;
-        }
-      }
-    }
-
-    return undefined;
+    // Keep the deadline active while response.json()/text() reads the body.
+    const timeout = AbortSignal.timeout(this.timeoutMs);
+    const signal = init.signal
+      ? AbortSignal.any([init.signal, timeout])
+      : timeout;
+    return fetch(url, { ...init, signal });
   }
 
   private getHeaders(): Record<string, string> {
@@ -668,616 +696,6 @@ export class XClient {
     }
   }
 
-  private firstText(
-    ...values: Array<string | undefined | null>
-  ): string | undefined {
-    for (const value of values) {
-      if (typeof value === "string") {
-        const trimmed = value.trim();
-        if (trimmed) {
-          return trimmed;
-        }
-      }
-    }
-    return undefined;
-  }
-
-  private collectTextFields(
-    value: unknown,
-    keys: Set<string>,
-    output: string[]
-  ): void {
-    if (!value) {
-      return;
-    }
-    if (typeof value === "string") {
-      return;
-    }
-
-    if (Array.isArray(value)) {
-      for (const item of value) {
-        this.collectTextFields(item, keys, output);
-      }
-      return;
-    }
-
-    if (typeof value === "object") {
-      for (const [key, nested] of Object.entries(
-        value as Record<string, unknown>
-      )) {
-        if (keys.has(key)) {
-          if (typeof nested === "string") {
-            const trimmed = nested.trim();
-            if (trimmed) {
-              output.push(trimmed);
-            }
-            continue;
-          }
-        }
-        this.collectTextFields(nested, keys, output);
-      }
-    }
-  }
-
-  private uniqueOrdered(values: string[]): string[] {
-    const seen = new Set<string>();
-    const result: string[] = [];
-    for (const value of values) {
-      if (seen.has(value)) {
-        continue;
-      }
-      seen.add(value);
-      result.push(value);
-    }
-    return result;
-  }
-
-  private extractArticleText(
-    result: GraphqlTweetResult | undefined
-  ): string | undefined {
-    const article = result?.article;
-    if (!article) {
-      return undefined;
-    }
-
-    const articleResult = article.article_results?.result ?? article;
-    if (process.env.XFEED_DEBUG_ARTICLE === "1") {
-      console.error(
-        "[xfeed][debug][article] payload:",
-        JSON.stringify(
-          {
-            rest_id: result?.rest_id,
-            article: articleResult,
-            note_tweet: result?.note_tweet?.note_tweet_results?.result ?? null,
-          },
-          null,
-          2
-        )
-      );
-    }
-    const title = this.firstText(articleResult.title, article.title);
-    let body = this.firstText(
-      articleResult.plain_text,
-      article.plain_text,
-      articleResult.body?.text,
-      articleResult.body?.richtext?.text,
-      articleResult.body?.rich_text?.text,
-      articleResult.content?.text,
-      articleResult.content?.richtext?.text,
-      articleResult.content?.rich_text?.text,
-      articleResult.text,
-      articleResult.richtext?.text,
-      articleResult.rich_text?.text,
-      article.body?.text,
-      article.body?.richtext?.text,
-      article.body?.rich_text?.text,
-      article.content?.text,
-      article.content?.richtext?.text,
-      article.content?.rich_text?.text,
-      article.text,
-      article.richtext?.text,
-      article.rich_text?.text
-    );
-
-    if (body && title && body.trim() === title.trim()) {
-      body = undefined;
-    }
-
-    if (!body) {
-      const collected: string[] = [];
-      this.collectTextFields(
-        articleResult,
-        new Set(["text", "title"]),
-        collected
-      );
-      this.collectTextFields(article, new Set(["text", "title"]), collected);
-      const unique = this.uniqueOrdered(collected);
-      const filtered = title
-        ? unique.filter((value) => value !== title)
-        : unique;
-      if (filtered.length > 0) {
-        body = filtered.join("\n\n");
-      }
-    }
-
-    if (title && body && !body.startsWith(title)) {
-      return `${title}\n\n${body}`;
-    }
-
-    return body ?? title;
-  }
-
-  private extractNoteTweetText(
-    result: GraphqlTweetResult | undefined
-  ): string | undefined {
-    const note = result?.note_tweet?.note_tweet_results?.result;
-    if (!note) {
-      return undefined;
-    }
-
-    return this.firstText(
-      note.text,
-      note.richtext?.text,
-      note.rich_text?.text,
-      note.content?.text,
-      note.content?.richtext?.text,
-      note.content?.rich_text?.text
-    );
-  }
-
-  private extractTweetText(
-    result: GraphqlTweetResult | undefined
-  ): string | undefined {
-    return (
-      this.extractArticleText(result) ??
-      this.extractNoteTweetText(result) ??
-      this.firstText(result?.legacy?.full_text)
-    );
-  }
-
-  /**
-   * Unwrap visibility wrapper if present.
-   * X sometimes wraps tweet results in a visibility container.
-   */
-  private unwrapTweetResult(
-    result: GraphqlTweetResult | undefined
-  ): GraphqlTweetResult | undefined {
-    if (!result) {
-      return undefined;
-    }
-    // Handle TweetWithVisibilityResults wrapper
-    if (result.tweet) {
-      return result.tweet;
-    }
-    return result;
-  }
-
-  /**
-   * Extract media items from extended_entities
-   */
-  private extractMedia(result: GraphqlTweetResult): MediaItem[] | undefined {
-    const rawMedia = result.legacy?.extended_entities?.media;
-    if (!rawMedia || rawMedia.length === 0) {
-      return undefined;
-    }
-
-    return rawMedia.map((item) => {
-      const mediaItem: MediaItem = {
-        id: item.id_str ?? "",
-        type: item.type,
-        url: item.media_url_https,
-        width: item.original_info?.width,
-        height: item.original_info?.height,
-      };
-
-      // Add video variants for video/gif types
-      if (item.video_info?.variants) {
-        mediaItem.videoVariants = item.video_info.variants
-          .filter((v) => v.content_type === "video/mp4")
-          .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0))
-          .map((v) => ({
-            bitrate: v.bitrate,
-            contentType: v.content_type,
-            url: v.url,
-          }));
-      }
-
-      return mediaItem;
-    });
-  }
-
-  /**
-   * Decode HTML entities in tweet text
-   * X API returns text with HTML entities encoded
-   */
-  private decodeHtmlEntities(text: string): string {
-    return text
-      .replace(/&gt;/g, ">")
-      .replace(/&lt;/g, "<")
-      .replace(/&amp;/g, "&")
-      .replace(/&quot;/g, '"')
-      .replace(/&#39;/g, "'")
-      .replace(/&apos;/g, "'")
-      .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
-      .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) =>
-        String.fromCharCode(Number.parseInt(hex, 16))
-      );
-  }
-
-  /**
-   * Check if a URL points to media (should be hidden from tweet text)
-   */
-  private isMediaUrl(expandedUrl: string | undefined): boolean {
-    if (!expandedUrl) return false;
-    const lower = expandedUrl.toLowerCase();
-    return (
-      lower.includes("pic.twitter.com") ||
-      lower.includes("video.twimg.com") ||
-      lower.includes("/photo/") ||
-      lower.includes("/video/")
-    );
-  }
-
-  /**
-   * Extract URL entities from legacy.entities.urls
-   * Long posts also carry the links of their full text in note_tweet's entity_set
-   * Filters out media URLs (t.co links that point to pic.twitter.com)
-   */
-  private extractUrls(result: GraphqlTweetResult): UrlEntity[] | undefined {
-    const legacyUrls = result.legacy?.entities?.urls ?? [];
-    const noteUrls =
-      result.note_tweet?.note_tweet_results?.result?.entity_set?.urls ?? [];
-
-    // legacy.entities only covers the truncated text of a long post, so the
-    // note's own links come first; each t.co link is listed once
-    let rawUrls = legacyUrls;
-    if (noteUrls.length > 0) {
-      const seen = new Set<string>();
-      rawUrls = [...noteUrls, ...legacyUrls].filter((u) => {
-        if (seen.has(u.url)) {
-          return false;
-        }
-        seen.add(u.url);
-        return true;
-      });
-    }
-    if (rawUrls.length === 0) {
-      return undefined;
-    }
-
-    // Filter out media URLs (pic.twitter.com, video.twimg.com) and undefined URLs
-    const urls = rawUrls
-      .filter((u) => u.expanded_url && !this.isMediaUrl(u.expanded_url))
-      .map((u) => ({
-        url: u.url,
-        expandedUrl: u.expanded_url,
-        displayUrl: u.display_url,
-        indices: u.indices,
-      }));
-
-    return urls.length > 0 ? urls : undefined;
-  }
-
-  /**
-   * Extract @mention entities from legacy.entities.user_mentions
-   */
-  private extractMentions(
-    result: GraphqlTweetResult
-  ): MentionEntity[] | undefined {
-    const rawMentions = result.legacy?.entities?.user_mentions;
-    if (!rawMentions || rawMentions.length === 0) {
-      return undefined;
-    }
-
-    const mentions = rawMentions.map((m) => ({
-      username: m.screen_name,
-      userId: m.id_str,
-      name: m.name,
-      indices: m.indices,
-    }));
-
-    return mentions.length > 0 ? mentions : undefined;
-  }
-
-  /**
-   * Strip all URLs from tweet text (media and external links)
-   * X includes t.co links in full_text, but hides them in UI
-   * Media URLs can be in entities.urls (pointing to pic.twitter.com) OR entities.media
-   * External URLs are stripped but still available in TweetData.urls for rendering
-   */
-  private stripUrlsFromText(text: string, result: GraphqlTweetResult): string {
-    // Long posts take their text from note_tweet, while the legacy indices
-    // below refer to the truncated legacy.full_text
-    if (this.extractNoteTweetText(result) !== undefined) {
-      return this.stripNoteTweetUrls(text, result);
-    }
-
-    const allIndices: [number, number][] = [];
-
-    // Collect ALL URL indices from entities.urls (both media and external)
-    const rawUrls = result.legacy?.entities?.urls;
-    if (rawUrls) {
-      for (const u of rawUrls) {
-        allIndices.push(u.indices);
-      }
-    }
-
-    // Check entities.media for direct media t.co URLs (videos, images)
-    const mediaEntities = result.legacy?.entities?.media;
-    if (mediaEntities) {
-      for (const m of mediaEntities) {
-        allIndices.push(m.indices);
-      }
-    }
-
-    if (allIndices.length === 0) {
-      return text;
-    }
-
-    // Sort by index descending to remove from end first (preserves earlier indices)
-    allIndices.sort((a, b) => b[0] - a[0]);
-
-    // Remove each URL from text (working backwards to preserve indices)
-    let result_text = text;
-    for (const [start, end] of allIndices) {
-      // Also trim trailing whitespace before the URL
-      let trimStart = start;
-      while (trimStart > 0 && result_text[trimStart - 1] === " ") {
-        trimStart--;
-      }
-      result_text =
-        result_text.substring(0, trimStart) + result_text.substring(end);
-    }
-
-    return result_text.trim();
-  }
-
-  /**
-   * Strip t.co links from the note_tweet text of a long post
-   * Removes the links by matching them in the text instead of cutting by index:
-   * legacy indices would delete real text around char 280, and X counts
-   * indices in code points rather than UTF-16 units
-   */
-  private stripNoteTweetUrls(text: string, result: GraphqlTweetResult): string {
-    const shortUrls = [
-      ...(result.note_tweet?.note_tweet_results?.result?.entity_set?.urls ??
-        []),
-      ...(result.legacy?.entities?.urls ?? []),
-      ...(result.legacy?.entities?.media ?? []),
-    ].map((entity) => entity.url);
-
-    let result_text = text;
-    for (const shortUrl of shortUrls) {
-      if (!shortUrl) {
-        continue;
-      }
-      let start = result_text.indexOf(shortUrl);
-      while (start !== -1) {
-        const end = start + shortUrl.length;
-        // Also trim trailing whitespace before the URL
-        while (start > 0 && result_text[start - 1] === " ") {
-          start--;
-        }
-        result_text =
-          result_text.substring(0, start) + result_text.substring(end);
-        start = result_text.indexOf(shortUrl, start);
-      }
-    }
-
-    return result_text.trim();
-  }
-
-  private mapTweetResult(
-    result: GraphqlTweetResult | undefined,
-    quoteDepth: number
-  ): TweetData | undefined {
-    const userResult = result?.core?.user_results?.result;
-    const userLegacy = userResult?.legacy;
-    const userCore = userResult?.core;
-    const username = userLegacy?.screen_name ?? userCore?.screen_name;
-    const name = userLegacy?.name ?? userCore?.name ?? username;
-    const userId = userResult?.rest_id;
-    if (!result?.rest_id || !username) {
-      return undefined;
-    }
-
-    const isArticle = !!result.article;
-    const rawText = this.extractTweetText(result);
-    if (!rawText) {
-      return undefined;
-    }
-    // Article text comes from plain_text field, not legacy.full_text,
-    // so legacy URL indices don't apply — skip stripping for articles
-    const strippedText = isArticle
-      ? rawText
-      : this.stripUrlsFromText(rawText, result);
-    const text = this.decodeHtmlEntities(strippedText);
-
-    // Handle quoted tweets recursively
-    let quotedTweet: TweetData | undefined;
-    if (quoteDepth > 0) {
-      const quotedResult = this.unwrapTweetResult(
-        result.quoted_status_result?.result
-      );
-      if (quotedResult) {
-        quotedTweet = this.mapTweetResult(quotedResult, quoteDepth - 1);
-      }
-    }
-
-    return {
-      id: result.rest_id,
-      text,
-      createdAt: result.legacy?.created_at,
-      replyCount: result.legacy?.reply_count,
-      retweetCount: result.legacy?.retweet_count,
-      likeCount: result.legacy?.favorite_count,
-      conversationId: result.legacy?.conversation_id_str,
-      inReplyToStatusId: result.legacy?.in_reply_to_status_id_str ?? undefined,
-      author: {
-        username,
-        name: name || username,
-      },
-      authorId: userId,
-      quotedTweet,
-      media: this.extractMedia(result),
-      urls: this.extractUrls(result),
-      mentions: this.extractMentions(result),
-      favorited: result.legacy?.favorited ?? false,
-      bookmarked: result.legacy?.bookmarked ?? false,
-      ...this.extractArticleMetadata(result),
-    };
-  }
-
-  private extractArticleMetadata(
-    result: GraphqlTweetResult
-  ): Pick<
-    import("./types").TweetData,
-    | "isArticle"
-    | "articleTitle"
-    | "articlePreviewText"
-    | "articleId"
-    | "articleCoverImageUrl"
-  > {
-    const article = result.article;
-    if (!article) {
-      return {};
-    }
-    const ar = article.article_results?.result;
-    const title = this.firstText(ar?.title, article.title);
-    const previewText = ar?.preview_text;
-    const articleId = ar?.rest_id;
-    const coverImageUrl = ar?.cover_media?.media_info?.original_img_url;
-
-    return {
-      isArticle: true,
-      articleTitle: title,
-      articlePreviewText: previewText,
-      articleId,
-      articleCoverImageUrl: coverImageUrl,
-    };
-  }
-
-  private collectTweetResultsFromEntry(entry: {
-    content?: {
-      itemContent?: {
-        tweet_results?: {
-          result?: GraphqlTweetResult;
-        };
-      };
-      item?: {
-        itemContent?: {
-          tweet_results?: {
-            result?: GraphqlTweetResult;
-          };
-        };
-      };
-      items?: Array<{
-        item?: {
-          itemContent?: {
-            tweet_results?: {
-              result?: GraphqlTweetResult;
-            };
-          };
-        };
-        itemContent?: {
-          tweet_results?: {
-            result?: GraphqlTweetResult;
-          };
-        };
-        content?: {
-          itemContent?: {
-            tweet_results?: {
-              result?: GraphqlTweetResult;
-            };
-          };
-        };
-      }>;
-    };
-  }): GraphqlTweetResult[] {
-    const results: GraphqlTweetResult[] = [];
-    const pushResult = (result?: GraphqlTweetResult) => {
-      if (result?.rest_id) {
-        results.push(result);
-      }
-    };
-
-    const content = entry.content;
-    pushResult(content?.itemContent?.tweet_results?.result);
-    pushResult(content?.item?.itemContent?.tweet_results?.result);
-
-    for (const item of content?.items ?? []) {
-      pushResult(item?.item?.itemContent?.tweet_results?.result);
-      pushResult(item?.itemContent?.tweet_results?.result);
-      pushResult(item?.content?.itemContent?.tweet_results?.result);
-    }
-
-    return results;
-  }
-
-  private parseTweetsFromInstructions(
-    instructions:
-      | Array<{
-          entries?: Array<{
-            content?: {
-              itemContent?: {
-                tweet_results?: {
-                  result?: GraphqlTweetResult;
-                };
-              };
-              item?: {
-                itemContent?: {
-                  tweet_results?: {
-                    result?: GraphqlTweetResult;
-                  };
-                };
-              };
-              items?: Array<{
-                item?: {
-                  itemContent?: {
-                    tweet_results?: {
-                      result?: GraphqlTweetResult;
-                    };
-                  };
-                };
-                itemContent?: {
-                  tweet_results?: {
-                    result?: GraphqlTweetResult;
-                  };
-                };
-                content?: {
-                  itemContent?: {
-                    tweet_results?: {
-                      result?: GraphqlTweetResult;
-                    };
-                  };
-                };
-              }>;
-            };
-          }>;
-        }>
-      | undefined,
-    quoteDepth: number
-  ): TweetData[] {
-    const tweets: TweetData[] = [];
-    const seen = new Set<string>();
-
-    for (const instruction of instructions ?? []) {
-      for (const entry of instruction.entries ?? []) {
-        const results = this.collectTweetResultsFromEntry(entry);
-        for (const result of results) {
-          const mapped = this.mapTweetResult(result, quoteDepth);
-          if (!mapped || seen.has(mapped.id)) {
-            continue;
-          }
-          seen.add(mapped.id);
-          tweets.push(mapped);
-        }
-      }
-    }
-
-    return tweets;
-  }
-
   private buildArticleFeatures(): Record<string, boolean> {
     return {
       rweb_video_screen_enabled: true,
@@ -1460,15 +878,7 @@ export class XClient {
             result?: {
               timeline?: {
                 timeline?: {
-                  instructions?: Array<{
-                    entries?: Array<{
-                      content?: {
-                        itemContent?: {
-                          tweet_results?: { result?: GraphqlTweetResult };
-                        };
-                      };
-                    }>;
-                  }>;
+                  instructions?: TimelineInstruction[];
                 };
               };
             };
@@ -1478,24 +888,14 @@ export class XClient {
 
       const instructions =
         data.data?.user?.result?.timeline?.timeline?.instructions ?? [];
-      for (const instruction of instructions) {
-        for (const entry of instruction.entries ?? []) {
-          const result = entry.content?.itemContent?.tweet_results?.result;
-          if (result?.rest_id !== tweetId) {
-            continue;
-          }
-          const articleResult = result.article?.article_results?.result;
-          const title = this.firstText(
-            articleResult?.title,
-            result.article?.title
-          );
-          const plainText = this.firstText(
-            articleResult?.plain_text,
-            result.article?.plain_text
-          );
-          return { title, plainText };
-        }
-      }
+      const result = findTweet(instructions, tweetId);
+      if (!result) return {};
+      const article = result.article;
+      const details = article?.article_results?.result;
+      return {
+        title: firstText(details?.title, article?.title),
+        plainText: firstText(details?.plain_text, article?.plain_text),
+      };
     } catch {
       return {};
     }
@@ -1507,32 +907,11 @@ export class XClient {
     tweetId: string,
     cursor?: string
   ): Promise<
-    | {
-        success: true;
-        data: {
-          tweetResult?: { result?: GraphqlTweetResult };
-          threaded_conversation_with_injections_v2?: {
-            instructions?: Array<{
-              entries?: Array<{
-                entryId?: string;
-                content?: {
-                  cursorType?: string;
-                  value?: string;
-                  itemContent?: {
-                    tweet_results?: {
-                      result?: GraphqlTweetResult;
-                    };
-                  };
-                };
-              }>;
-            }>;
-          };
-        };
-      }
-    | { success: false; error: string }
+    { success: true; data: TweetDetailData } | { success: false; error: string }
   > {
     const variables: Record<string, unknown> = {
       focalTweetId: tweetId,
+      withFocalTweet: true,
       with_rux_injections: false,
       rankingMode: "Relevance",
       includePromotedContent: true,
@@ -1579,29 +958,20 @@ export class XClient {
         }
 
         const data = (await response.json()) as {
-          data?: {
-            tweetResult?: { result?: GraphqlTweetResult };
-            threaded_conversation_with_injections_v2?: {
-              instructions?: Array<{
-                entries?: Array<{
-                  entryId?: string;
-                  content?: {
-                    cursorType?: string;
-                    value?: string;
-                    itemContent?: {
-                      tweet_results?: {
-                        result?: GraphqlTweetResult;
-                      };
-                    };
-                  };
-                }>;
-              }>;
-            };
-          };
+          data?: TweetDetailData;
           errors?: Array<{ message: string; code?: number }>;
         };
 
-        if (data.errors && data.errors.length > 0) {
+        // Unavailable siblings can produce errors alongside a usable thread.
+        const instructions =
+          data.data?.threaded_conversation_with_injections_v2?.instructions;
+        const direct =
+          data.data?.tweetResult ?? data.data?.tweet_result_by_rest_id;
+        if (
+          data.errors?.length &&
+          !unwrapTweet(direct?.result)?.rest_id &&
+          tweetGroups(instructions).next().done
+        ) {
           return {
             success: false as const,
             error: data.errors.map((e) => e.message).join(", "),
@@ -1612,7 +982,6 @@ export class XClient {
       };
 
       let lastError: string | undefined;
-      let had404 = false;
 
       const tryOnce = async () => {
         const queryIds = await this.getTweetDetailQueryIds();
@@ -1628,7 +997,7 @@ export class XClient {
             return parseResponse(response);
           }
 
-          had404 = true;
+          await response.body?.cancel();
 
           const postResponse = await this.fetchWithTimeout(
             `${X_API_BASE}/${queryId}/TweetDetail`,
@@ -1643,6 +1012,7 @@ export class XClient {
             return parseResponse(postResponse);
           }
 
+          await postResponse.body?.cancel();
           lastError = "HTTP 404";
         }
 
@@ -1657,7 +1027,31 @@ export class XClient {
         return firstAttempt;
       }
 
-      if (had404) {
+      if (firstAttempt.error === "HTTP 404") {
+        this.pageQueryIds.delete("TweetDetail");
+        if (!cursor && /^\d+$/.test(tweetId)) {
+          const page = await this.readFallbackPage({
+            type: "tweet",
+            username: "i",
+            tweetId,
+          });
+          if (page.error) return { success: false, error: page.error };
+          const detail: TweetDetailData = {};
+          for (const { data } of page.results) {
+            const direct = data.tweet_result_by_rest_id;
+            if (unwrapTweet(direct?.result)?.rest_id === tweetId)
+              detail.tweet_result_by_rest_id = direct;
+            const thread = data.threaded_conversation_with_injections_v2;
+            if (thread && findTweet(thread.instructions, tweetId))
+              detail.threaded_conversation_with_injections_v2 = thread;
+          }
+          if (
+            detail.threaded_conversation_with_injections_v2 ||
+            detail.tweet_result_by_rest_id
+          ) {
+            return { success: true, data: detail };
+          }
+        }
         await this.refreshQueryIds();
         return tryOnce();
       }
@@ -1681,33 +1075,23 @@ export class XClient {
     }
 
     const tweetResult =
-      (response.data.tweetResult as { result?: GraphqlTweetResult } | undefined)
-        ?.result ??
-      this.findTweetInInstructions(
-        response.data.threaded_conversation_with_injections_v2?.instructions as
-          | Array<{
-              entries?: Array<{
-                content?: {
-                  itemContent?: {
-                    tweet_results?: {
-                      result?: GraphqlTweetResult;
-                    };
-                  };
-                };
-              }>;
-            }>
-          | undefined,
+      unwrapTweet(
+        (response.data.tweetResult ?? response.data.tweet_result_by_rest_id)
+          ?.result
+      ) ??
+      findTweet(
+        response.data.threaded_conversation_with_injections_v2?.instructions,
         tweetId
       );
 
-    const mapped = this.mapTweetResult(tweetResult, this.quoteDepth);
+    const mapped = mapTweetResult(tweetResult, this.quoteDepth);
     if (mapped) {
       if (tweetResult?.article) {
-        const title = this.firstText(
+        const title = firstText(
           tweetResult.article.article_results?.result?.title,
           tweetResult.article.title
         );
-        const articleText = this.extractArticleText(tweetResult);
+        const articleText = extractArticleText(tweetResult);
         if (title && (!articleText || articleText.trim() === title.trim())) {
           const userId = tweetResult.core?.user_results?.result?.rest_id;
           if (userId) {
@@ -2195,17 +1579,7 @@ export class XClient {
               search_by_raw_query?: {
                 search_timeline?: {
                   timeline?: {
-                    instructions?: Array<{
-                      entries?: Array<{
-                        content?: {
-                          itemContent?: {
-                            tweet_results?: {
-                              result?: GraphqlTweetResult;
-                            };
-                          };
-                        };
-                      }>;
-                    }>;
+                    instructions?: TimelineInstruction[];
                   };
                 };
               };
@@ -2224,7 +1598,7 @@ export class XClient {
           const instructions =
             data.data?.search_by_raw_query?.search_timeline?.timeline
               ?.instructions;
-          const tweets = this.parseTweetsFromInstructions(
+          const tweets = parseTweetsFromInstructions(
             instructions,
             this.quoteDepth
           );
@@ -2293,43 +1667,36 @@ export class XClient {
           continue;
         }
 
-        const username =
-          typeof data?.screen_name === "string"
-            ? data.screen_name
-            : typeof (data?.user as Record<string, unknown> | undefined)
-                  ?.screen_name === "string"
-              ? ((data.user as Record<string, unknown>).screen_name as string)
-              : null;
-
-        const name =
-          typeof data?.name === "string"
-            ? data.name
-            : typeof (data?.user as Record<string, unknown> | undefined)
-                  ?.name === "string"
-              ? ((data.user as Record<string, unknown>).name as string)
-              : (username ?? "");
-
+        // Settings and verification endpoints can return different ID fields.
+        // Prefer strings so that large IDs never lose precision in JS.
+        const nested = data?.user as Record<string, unknown> | undefined;
+        const username = firstText(
+          typeof data?.screen_name === "string" ? data.screen_name : undefined,
+          typeof nested?.screen_name === "string"
+            ? nested.screen_name
+            : undefined
+        );
+        const name = typeof data?.name === "string" ? data.name : nested?.name;
+        const ids = [
+          data?.user_id_str,
+          data?.id_str,
+          data?.user_id,
+          data?.id,
+          nested?.id_str,
+          nested?.id,
+        ];
         const userId =
-          typeof data?.user_id === "string"
-            ? data.user_id
-            : typeof data?.user_id_str === "string"
-              ? data.user_id_str
-              : typeof (data?.user as Record<string, unknown> | undefined)
-                    ?.id_str === "string"
-                ? (data.user as Record<string, unknown>).id_str
-                : typeof (data?.user as Record<string, unknown> | undefined)
-                      ?.id === "string"
-                  ? (data.user as Record<string, unknown>).id
-                  : null;
+          ids.find((value) => typeof value === "string" && value.length > 0) ??
+          ids.find((value) => Number.isSafeInteger(value));
 
         if (username && userId) {
-          this.clientUserId = userId as string;
+          this.clientUserId = String(userId);
           return {
             success: true,
             user: {
-              id: userId as string,
-              username: username as string,
-              name: (name || username) as string,
+              id: this.clientUserId,
+              username,
+              name: typeof name === "string" && name ? name : username,
             },
           };
         }
@@ -2368,6 +1735,7 @@ export class XClient {
         const name = nameMatch?.[1]?.replace(/\\"/g, '"');
 
         if (username && userId) {
+          this.clientUserId = userId;
           return {
             success: true,
             user: {
@@ -2404,81 +1772,24 @@ export class XClient {
     const instructions =
       response.data.threaded_conversation_with_injections_v2?.instructions;
 
-    // Custom parsing to preserve nested reply groupings from items[]
     const replies: TweetData[] = [];
     const seen = new Set<string>();
-
-    // Type for entry content with items array (conversation groupings)
-    type EntryContent = {
-      itemContent?: { tweet_results?: { result?: GraphqlTweetResult } };
-      item?: {
-        itemContent?: { tweet_results?: { result?: GraphqlTweetResult } };
-      };
-      items?: Array<{
-        item?: {
-          itemContent?: { tweet_results?: { result?: GraphqlTweetResult } };
-        };
-        itemContent?: { tweet_results?: { result?: GraphqlTweetResult } };
-        content?: {
-          itemContent?: { tweet_results?: { result?: GraphqlTweetResult } };
-        };
-      }>;
-    };
-
-    for (const instruction of instructions ?? []) {
-      for (const entry of instruction.entries ?? []) {
-        const content = entry.content as EntryContent | undefined;
-        const items = content?.items;
-
-        if (items && items.length > 0) {
-          // Entry has grouped conversation - extract tweets in order
-          const groupTweets: TweetData[] = [];
-          for (const item of items) {
-            const result =
-              item?.item?.itemContent?.tweet_results?.result ??
-              item?.itemContent?.tweet_results?.result ??
-              item?.content?.itemContent?.tweet_results?.result;
-            const mapped = this.mapTweetResult(result, this.quoteDepth);
-            if (mapped) groupTweets.push(mapped);
-          }
-
-          // Find direct reply to the target tweet
-          const directReply = groupTweets.find(
-            (t) => t.inReplyToStatusId === tweetId
-          );
-          if (directReply && !seen.has(directReply.id)) {
-            seen.add(directReply.id);
-
-            // Find first nested reply (reply to the direct reply)
-            const nestedReply = groupTweets.find(
-              (t) => t.inReplyToStatusId === directReply.id
-            );
-            if (nestedReply) {
-              directReply.nestedReplyPreview = nestedReply;
-            }
-
-            replies.push(directReply);
-          }
-        } else {
-          // Single tweet entry
-          const result =
-            content?.itemContent?.tweet_results?.result ??
-            content?.item?.itemContent?.tweet_results?.result;
-          const mapped = this.mapTweetResult(result, this.quoteDepth);
-          if (
-            mapped &&
-            mapped.inReplyToStatusId === tweetId &&
-            !seen.has(mapped.id)
-          ) {
-            seen.add(mapped.id);
-            replies.push(mapped);
-          }
-        }
+    for (const group of tweetGroups(instructions)) {
+      const tweets = group
+        .map((result) => mapTweetResult(result, this.quoteDepth))
+        .filter((tweet): tweet is TweetData => !!tweet);
+      for (const reply of tweets) {
+        if (reply.inReplyToStatusId !== tweetId || seen.has(reply.id)) continue;
+        seen.add(reply.id);
+        reply.nestedReplyPreview = tweets.find(
+          (item) => item.inReplyToStatusId === reply.id
+        );
+        replies.push(reply);
       }
     }
 
     // Extract pagination cursor for loading more replies
-    const nextCursor = this.extractBottomCursor(instructions);
+    const nextCursor = bottomCursor(instructions);
 
     return { success: true, tweets: replies, nextCursor };
   }
@@ -2494,14 +1805,26 @@ export class XClient {
 
     const instructions =
       response.data.threaded_conversation_with_injections_v2?.instructions;
-    const tweets = this.parseTweetsFromInstructions(
-      instructions,
-      this.quoteDepth
-    );
+    const tweets = parseTweetsFromInstructions(instructions, this.quoteDepth);
 
     const target = tweets.find((t) => t.id === tweetId);
     const rootId = target?.conversationId || tweetId;
-    const thread = tweets.filter((tweet) => tweet.conversationId === rootId);
+    // A module can precede its parent, and current replies sometimes only
+    // include the parent link. Traverse the links once, independent of order.
+    const connected = new Set([tweetId, rootId]);
+    const children = new Map<string, string[]>();
+    for (const tweet of tweets) {
+      if (tweet.conversationId === rootId) connected.add(tweet.id);
+      const parent = tweet.inReplyToStatusId;
+      if (!parent) continue;
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent)!.push(tweet.id);
+    }
+    // Set iteration also visits newly added IDs, once per ID even with cycles.
+    for (const parent of connected) {
+      for (const child of children.get(parent) ?? []) connected.add(child);
+    }
+    const thread = tweets.filter((tweet) => connected.has(tweet.id));
 
     thread.sort((a, b) => {
       const aTime = a.createdAt ? Date.parse(a.createdAt) : 0;
@@ -2527,474 +1850,156 @@ export class XClient {
     };
   }
 
-  private async getBookmarksQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId("Bookmarks");
-    return Array.from(
-      new Set([primary, "RV1g3b8n_SGOHwkqKYSCFw", "tmd4ifV8RHltzn8ymGg1aw"])
-    );
-  }
+  /** All feed tabs share one request, retry and post-mapping path. Only a
+   * missing operation warrants another ID. Never retry an auth or rate limit
+   * response with another ID or turn a schema change into an empty timeline. */
+  private async fetchTimeline(
+    operation: TimelineOperation,
+    variables: Record<string, unknown>,
+    features: Record<string, boolean>,
+    fieldToggles?: Record<string, boolean>
+  ): Promise<TimelineResult> {
+    const params = new URLSearchParams({
+      variables: JSON.stringify(variables),
+      features: JSON.stringify(features),
+    });
+    if (fieldToggles) params.set("fieldToggles", JSON.stringify(fieldToggles));
 
-  private async getHomeTimelineQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId("HomeTimeline");
-    return Array.from(
-      new Set([primary, "edseUwk9sP5Phz__9TIRnA", "V7xdnRnvW6a8vIsMr9xK7A"])
-    );
-  }
-
-  private async getHomeLatestTimelineQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId("HomeLatestTimeline");
-    return Array.from(
-      new Set([primary, "iOEZpOdfekFsxSlPQCQtPg", "zhX91JE87mWvfprhYE97xA"])
-    );
-  }
-
-  private extractBottomCursor(
-    instructions:
-      | Array<{
-          entry?: {
-            entryId?: string;
-            content?: {
-              value?: string;
-              cursorType?: string;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ids = new Set([
+        await this.getQueryId(operation),
+        QUERY_IDS[operation],
+        ...(ALTERNATE_QUERY_IDS[operation] ?? []),
+      ]);
+      for (const id of ids) {
+        try {
+          const response = await this.fetchWithTimeout(
+            `${X_API_BASE}/${id}/${operation}?${params}`,
+            { method: "GET", headers: this.getHeaders() }
+          );
+          if (response.status === 404) {
+            await response.body?.cancel();
+            continue;
+          }
+          if (!response.ok) {
+            return {
+              success: false,
+              error: `HTTP ${response.status}: ${(await response.text()).slice(0, 200)}`,
             };
+          }
+          const body = (await response.json()) as {
+            data?: TimelineData;
+            errors?: Array<{ message: string }>;
           };
-          entries?: Array<{
-            entryId?: string;
-            content?: {
-              value?: string;
-              cursorType?: string;
+          const instructions = timelineInstructions(operation, body.data);
+          const tweets = parseTweetsFromInstructions(
+            instructions,
+            this.quoteDepth
+          );
+          if (body.errors?.length && !tweets.length) {
+            return {
+              success: false,
+              error: body.errors.map((e) => e.message).join(", "),
             };
-          }>;
-        }>
-      | undefined
-  ): string | undefined {
-    if (!instructions) {
-      return undefined;
-    }
-
-    let bottomCursor: string | undefined;
-
-    for (const instruction of instructions) {
-      // Check instruction.entry (TimelineReplaceEntry)
-      if (
-        instruction.entry?.content?.cursorType === "Bottom" &&
-        instruction.entry.content.value
-      ) {
-        bottomCursor = instruction.entry.content.value;
-      }
-
-      // Check instruction.entries (TimelineAddEntries)
-      for (const entry of instruction.entries ?? []) {
-        if (entry.content?.cursorType === "Bottom" && entry.content.value) {
-          bottomCursor = entry.content.value;
+          }
+          if (!instructions) {
+            return {
+              success: false,
+              error: "X returned an unrecognized timeline response.",
+            };
+          }
+          return {
+            success: true,
+            tweets,
+            nextCursor: bottomCursor(instructions),
+          };
+        } catch (error) {
+          return {
+            success: false,
+            error: error instanceof Error ? error.message : String(error),
+          };
         }
       }
+      if (attempt === 0) {
+        this.pageQueryIds.delete(operation);
+        if (
+          !variables.cursor &&
+          (operation === "Bookmarks" ||
+            operation === "HomeTimeline" ||
+            operation === "HomeLatestTimeline")
+        ) {
+          const page = await this.readFallbackPage({
+            type: operation === "Bookmarks" ? "bookmarks" : "home",
+          });
+          if (page.error) return { success: false, error: page.error };
+          // Both home tabs share a response shape. Match the operation so
+          // the For You page cannot be shown as Following (or vice versa).
+          const named = page.results.find(
+            (item) => item.operation === operation
+          );
+          const instructions = timelineInstructions(operation, named?.data);
+          if (instructions) {
+            return {
+              success: true,
+              tweets: parseTweetsFromInstructions(
+                instructions,
+                this.quoteDepth
+              ),
+              nextCursor: bottomCursor(instructions),
+            };
+          }
+        }
+        await this.refreshQueryIds();
+      }
     }
-
-    return bottomCursor;
+    return {
+      success: false,
+      error: `HTTP 404: X did not recognize ${operation} after refreshing its query ID.`,
+    };
   }
 
-  /**
-   * Get the authenticated user's bookmarks
-   * @param count Number of bookmarks to fetch (default 20)
-   * @param cursor Pagination cursor from previous response's nextCursor
-   */
   async getBookmarks(count = 20, cursor?: string): Promise<TimelineResult> {
-    const variables: Record<string, unknown> = {
-      count,
-      includePromotedContent: false,
-      withDownvotePerspective: false,
-      withReactionsMetadata: false,
-      withReactionsPerspective: false,
-    };
-
-    if (cursor) {
-      variables.cursor = cursor;
-    }
-
-    const features = this.buildBookmarksFeatures();
-
-    const tryOnce = async () => {
-      let lastError: string | undefined;
-      let had404 = false;
-      const queryIds = await this.getBookmarksQueryIds();
-
-      for (const queryId of queryIds) {
-        const params = new URLSearchParams({
-          variables: JSON.stringify(variables),
-          features: JSON.stringify(features),
-        });
-        const url = `${X_API_BASE}/${queryId}/Bookmarks?${params.toString()}`;
-
-        try {
-          const response = await this.fetchWithTimeout(url, {
-            method: "GET",
-            headers: this.getHeaders(),
-          });
-
-          if (response.status === 404) {
-            had404 = true;
-            lastError = `HTTP ${response.status}`;
-            continue;
-          }
-
-          if (!response.ok) {
-            const text = await response.text();
-            return {
-              success: false as const,
-              error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-              had404,
-            };
-          }
-
-          const data = (await response.json()) as {
-            data?: {
-              bookmark_timeline_v2?: {
-                timeline?: {
-                  instructions?: Array<{
-                    entries?: Array<{
-                      entryId?: string;
-                      content?: {
-                        value?: string;
-                        cursorType?: string;
-                        itemContent?: {
-                          tweet_results?: {
-                            result?: GraphqlTweetResult;
-                          };
-                        };
-                      };
-                    }>;
-                  }>;
-                };
-              };
-            };
-            errors?: Array<{ message: string }>;
-          };
-
-          const instructions =
-            data.data?.bookmark_timeline_v2?.timeline?.instructions;
-
-          // Only fail on errors if there's no usable data (partial errors are OK)
-          if (data.errors && data.errors.length > 0 && !instructions?.length) {
-            return {
-              success: false as const,
-              error: data.errors.map((e) => e.message).join(", "),
-              had404,
-            };
-          }
-          const tweets = this.parseTweetsFromInstructions(
-            instructions,
-            this.quoteDepth
-          );
-          const nextCursor = this.extractBottomCursor(instructions);
-
-          return { success: true as const, tweets, nextCursor, had404 };
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false as const,
-        error: lastError ?? "Unknown error fetching bookmarks",
-        had404,
-      };
-    };
-
-    const firstAttempt = await tryOnce();
-    if (firstAttempt.success) {
-      return {
-        success: true,
-        tweets: firstAttempt.tweets,
-        nextCursor: firstAttempt.nextCursor,
-      };
-    }
-
-    if (firstAttempt.had404) {
-      await this.refreshQueryIds();
-      const secondAttempt = await tryOnce();
-      if (secondAttempt.success) {
-        return {
-          success: true,
-          tweets: secondAttempt.tweets,
-          nextCursor: secondAttempt.nextCursor,
-        };
-      }
-      return { success: false, error: secondAttempt.error };
-    }
-
-    return { success: false, error: firstAttempt.error };
+    return this.fetchTimeline(
+      "Bookmarks",
+      {
+        count,
+        cursor,
+        includePromotedContent: false,
+        withDownvotePerspective: false,
+        withReactionsMetadata: false,
+        withReactionsPerspective: false,
+      },
+      this.buildBookmarksFeatures()
+    );
   }
 
-  /**
-   * Get the "For You" timeline (algorithmic feed)
-   * @param count Number of tweets to fetch (default 20)
-   * @param cursor Pagination cursor from previous response's nextCursor
-   */
   async getHomeTimeline(count = 20, cursor?: string): Promise<TimelineResult> {
-    const variables: Record<string, unknown> = {
-      count,
-      includePromotedContent: true,
-      withCommunity: true,
-    };
-
-    if (cursor) {
-      variables.cursor = cursor;
-    } else {
-      variables.requestContext = "launch";
-    }
-
-    const features = this.buildTimelineFeatures();
-
-    const tryOnce = async () => {
-      let lastError: string | undefined;
-      let had404 = false;
-      const queryIds = await this.getHomeTimelineQueryIds();
-
-      for (const queryId of queryIds) {
-        const params = new URLSearchParams({
-          variables: JSON.stringify(variables),
-          features: JSON.stringify(features),
-          fieldToggles: JSON.stringify(this.buildTimelineFieldToggles()),
-        });
-        const url = `${X_API_BASE}/${queryId}/HomeTimeline?${params.toString()}`;
-
-        try {
-          const response = await this.fetchWithTimeout(url, {
-            method: "GET",
-            headers: this.getHeaders(),
-          });
-
-          if (response.status === 404) {
-            had404 = true;
-            lastError = `HTTP ${response.status}`;
-            continue;
-          }
-
-          if (!response.ok) {
-            const text = await response.text();
-            return {
-              success: false as const,
-              error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-              had404,
-            };
-          }
-
-          const data = (await response.json()) as {
-            data?: {
-              home?: {
-                home_timeline_urt?: {
-                  instructions?: Array<{
-                    entries?: Array<{
-                      entryId?: string;
-                      content?: {
-                        value?: string;
-                        cursorType?: string;
-                        itemContent?: {
-                          tweet_results?: {
-                            result?: GraphqlTweetResult;
-                          };
-                        };
-                      };
-                    }>;
-                  }>;
-                };
-              };
-            };
-            errors?: Array<{ message: string }>;
-          };
-
-          const instructions = data.data?.home?.home_timeline_urt?.instructions;
-
-          // X API can return partial errors alongside valid data
-          // Only fail if there are errors AND no usable data
-          if (data.errors && data.errors.length > 0 && !instructions?.length) {
-            return {
-              success: false as const,
-              error: data.errors.map((e) => e.message).join(", "),
-              had404,
-            };
-          }
-
-          const tweets = this.parseTweetsFromInstructions(
-            instructions,
-            this.quoteDepth
-          );
-          const nextCursor = this.extractBottomCursor(instructions);
-
-          return { success: true as const, tweets, nextCursor, had404 };
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false as const,
-        error: lastError ?? "Unknown error fetching home timeline",
-        had404,
-      };
-    };
-
-    const firstAttempt = await tryOnce();
-    if (firstAttempt.success) {
-      return {
-        success: true,
-        tweets: firstAttempt.tweets,
-        nextCursor: firstAttempt.nextCursor,
-      };
-    }
-
-    if (firstAttempt.had404) {
-      await this.refreshQueryIds();
-      const secondAttempt = await tryOnce();
-      if (secondAttempt.success) {
-        return {
-          success: true,
-          tweets: secondAttempt.tweets,
-          nextCursor: secondAttempt.nextCursor,
-        };
-      }
-      return { success: false, error: secondAttempt.error };
-    }
-
-    return { success: false, error: firstAttempt.error };
+    return this.fetchHome("HomeTimeline", count, cursor);
   }
 
-  /**
-   * Get the "Following" timeline (chronological feed)
-   * @param count Number of tweets to fetch (default 20)
-   * @param cursor Pagination cursor from previous response's nextCursor
-   */
   async getHomeLatestTimeline(
     count = 20,
     cursor?: string
   ): Promise<TimelineResult> {
-    const variables: Record<string, unknown> = {
-      count,
-      includePromotedContent: true,
-      withCommunity: true,
-    };
+    return this.fetchHome("HomeLatestTimeline", count, cursor);
+  }
 
-    if (cursor) {
-      variables.cursor = cursor;
-    } else {
-      variables.requestContext = "launch";
-    }
-
-    const features = this.buildTimelineFeatures();
-
-    const tryOnce = async () => {
-      let lastError: string | undefined;
-      let had404 = false;
-      const queryIds = await this.getHomeLatestTimelineQueryIds();
-
-      for (const queryId of queryIds) {
-        const params = new URLSearchParams({
-          variables: JSON.stringify(variables),
-          features: JSON.stringify(features),
-          fieldToggles: JSON.stringify(this.buildTimelineFieldToggles()),
-        });
-        const url = `${X_API_BASE}/${queryId}/HomeLatestTimeline?${params.toString()}`;
-
-        try {
-          const response = await this.fetchWithTimeout(url, {
-            method: "GET",
-            headers: this.getHeaders(),
-          });
-
-          if (response.status === 404) {
-            had404 = true;
-            lastError = `HTTP ${response.status}`;
-            continue;
-          }
-
-          if (!response.ok) {
-            const text = await response.text();
-            return {
-              success: false as const,
-              error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-              had404,
-            };
-          }
-
-          const data = (await response.json()) as {
-            data?: {
-              home?: {
-                home_timeline_urt?: {
-                  instructions?: Array<{
-                    entries?: Array<{
-                      entryId?: string;
-                      content?: {
-                        value?: string;
-                        cursorType?: string;
-                        itemContent?: {
-                          tweet_results?: {
-                            result?: GraphqlTweetResult;
-                          };
-                        };
-                      };
-                    }>;
-                  }>;
-                };
-              };
-            };
-            errors?: Array<{ message: string }>;
-          };
-
-          const instructions = data.data?.home?.home_timeline_urt?.instructions;
-
-          // X API can return partial errors alongside valid data
-          // Only fail if there are errors AND no usable data
-          if (data.errors && data.errors.length > 0 && !instructions?.length) {
-            return {
-              success: false as const,
-              error: data.errors.map((e) => e.message).join(", "),
-              had404,
-            };
-          }
-
-          const tweets = this.parseTweetsFromInstructions(
-            instructions,
-            this.quoteDepth
-          );
-          const nextCursor = this.extractBottomCursor(instructions);
-
-          return { success: true as const, tweets, nextCursor, had404 };
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false as const,
-        error: lastError ?? "Unknown error fetching latest timeline",
-        had404,
-      };
-    };
-
-    const firstAttempt = await tryOnce();
-    if (firstAttempt.success) {
-      return {
-        success: true,
-        tweets: firstAttempt.tweets,
-        nextCursor: firstAttempt.nextCursor,
-      };
-    }
-
-    if (firstAttempt.had404) {
-      await this.refreshQueryIds();
-      const secondAttempt = await tryOnce();
-      if (secondAttempt.success) {
-        return {
-          success: true,
-          tweets: secondAttempt.tweets,
-          nextCursor: secondAttempt.nextCursor,
-        };
-      }
-      return { success: false, error: secondAttempt.error };
-    }
-
-    return { success: false, error: firstAttempt.error };
+  private fetchHome(
+    operation: "HomeTimeline" | "HomeLatestTimeline",
+    count: number,
+    cursor?: string
+  ) {
+    return this.fetchTimeline(
+      operation,
+      {
+        count,
+        includePromotedContent: true,
+        withCommunity: true,
+        ...(cursor ? { cursor } : { requestContext: "launch" }),
+      },
+      this.buildTimelineFeatures(),
+      this.buildTimelineFieldToggles()
+    );
   }
 
   /**
@@ -3047,148 +2052,21 @@ export class XClient {
     };
   }
 
-  private async getBookmarkFolderQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId("BookmarkFolderTimeline");
-    // Include both known working query IDs as fallbacks
-    return Array.from(
-      new Set([primary, "k1EDbfGbnVjJ6SCvVbT6Og", "KJIQpsvxrTfRIlbaRIySHQ"])
-    );
-  }
-
-  /**
-   * Get bookmarks from a specific folder
-   * Note: Unlike other timeline endpoints, BookmarkFolderTimeline doesn't accept a count parameter
-   * @param folderId The bookmark folder/collection ID
-   * @param _count Unused - kept for API compatibility
-   * @param cursor Pagination cursor from previous response's nextCursor
-   */
+  // The folder endpoint does not accept a count parameter.
   async getBookmarkFolderTimeline(
     folderId: string,
     _count = 20,
     cursor?: string
   ): Promise<TimelineResult> {
-    // BookmarkFolderTimeline doesn't accept count parameter (unlike regular bookmarks)
-    const variables: Record<string, unknown> = {
-      bookmark_collection_id: folderId,
-      includePromotedContent: true,
-    };
-
-    if (cursor) {
-      variables.cursor = cursor;
-    }
-
-    const features = this.buildBookmarksFeatures();
-
-    const tryOnce = async () => {
-      let lastError: string | undefined;
-      let had404 = false;
-      const queryIds = await this.getBookmarkFolderQueryIds();
-
-      for (const queryId of queryIds) {
-        const params = new URLSearchParams({
-          variables: JSON.stringify(variables),
-          features: JSON.stringify(features),
-        });
-        const url = `${X_API_BASE}/${queryId}/BookmarkFolderTimeline?${params.toString()}`;
-
-        try {
-          const response = await this.fetchWithTimeout(url, {
-            method: "GET",
-            headers: this.getHeaders(),
-          });
-
-          if (response.status === 404) {
-            had404 = true;
-            lastError = `HTTP ${response.status}`;
-            continue;
-          }
-
-          if (!response.ok) {
-            const text = await response.text();
-            return {
-              success: false as const,
-              error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-              had404,
-            };
-          }
-
-          const data = (await response.json()) as {
-            data?: {
-              bookmark_collection_timeline?: {
-                timeline?: {
-                  instructions?: Array<{
-                    entries?: Array<{
-                      entryId?: string;
-                      content?: {
-                        value?: string;
-                        cursorType?: string;
-                        itemContent?: {
-                          tweet_results?: {
-                            result?: GraphqlTweetResult;
-                          };
-                        };
-                      };
-                    }>;
-                  }>;
-                };
-              };
-            };
-            errors?: Array<{ message: string }>;
-          };
-
-          const instructions =
-            data.data?.bookmark_collection_timeline?.timeline?.instructions;
-
-          // Only fail on errors if there's no usable data (partial errors are OK)
-          if (data.errors && data.errors.length > 0 && !instructions?.length) {
-            return {
-              success: false as const,
-              error: data.errors.map((e) => e.message).join(", "),
-              had404,
-            };
-          }
-          const tweets = this.parseTweetsFromInstructions(
-            instructions,
-            this.quoteDepth
-          );
-          const nextCursor = this.extractBottomCursor(instructions);
-
-          return { success: true as const, tweets, nextCursor, had404 };
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false as const,
-        error: lastError ?? "Unknown error fetching bookmark folder",
-        had404,
-      };
-    };
-
-    const firstAttempt = await tryOnce();
-    if (firstAttempt.success) {
-      return {
-        success: true,
-        tweets: firstAttempt.tweets,
-        nextCursor: firstAttempt.nextCursor,
-      };
-    }
-
-    if (firstAttempt.had404) {
-      await this.refreshQueryIds();
-      const secondAttempt = await tryOnce();
-      if (secondAttempt.success) {
-        return {
-          success: true,
-          tweets: secondAttempt.tweets,
-          nextCursor: secondAttempt.nextCursor,
-        };
-      }
-      return { success: false, error: secondAttempt.error };
-    }
-
-    return { success: false, error: firstAttempt.error };
+    return this.fetchTimeline(
+      "BookmarkFolderTimeline",
+      {
+        bookmark_collection_id: folderId,
+        cursor,
+        includePromotedContent: true,
+      },
+      this.buildBookmarksFeatures()
+    );
   }
 
   /**
@@ -3397,8 +2275,8 @@ export class XClient {
         // Extract target tweet if present
         const targetObject = itemContent.template?.target_objects?.[0];
         if (targetObject?.tweet_results?.result) {
-          const tweet = this.mapTweetResult(
-            this.unwrapTweetResult(targetObject.tweet_results.result),
+          const tweet = mapTweetResult(
+            unwrapTweet(targetObject.tweet_results.result),
             0
           );
           if (tweet) {
@@ -3563,38 +2441,6 @@ export class XClient {
     );
   }
 
-  private async getUserTweetsQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId("UserTweets");
-    return Array.from(
-      new Set([
-        primary,
-        "HuTx74BxAnezK1gWvYY7zg",
-        "V1ze5q3ijDS1VeLwLY0m7g",
-        "LNhjy8t3XpIrBYM-ms7sPQ",
-      ])
-    );
-  }
-
-  private async getLikesQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId("Likes");
-    return Array.from(new Set([primary, "JR2gceKucIKcVNB_9JkhsA"]));
-  }
-
-  private async getUserRepliesQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId("UserTweetsAndReplies");
-    return Array.from(new Set([primary, "_P1zJA2kS9W1PLHKdThsrg"]));
-  }
-
-  private async getUserMediaQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId("UserMedia");
-    return Array.from(new Set([primary, "YqiE3JL1KNgf9nSt-YCt0A"]));
-  }
-
-  private async getUserHighlightsQueryIds(): Promise<string[]> {
-    const primary = await this.getQueryId("UserHighlightsTweets");
-    return Array.from(new Set([primary, "D-zTJ8kigVHMaLAydoXtqA"]));
-  }
-
   private buildUserProfileFeatures(): Record<string, boolean> {
     return {
       ...this.buildSearchFeatures(),
@@ -3621,6 +2467,8 @@ export class XClient {
   ): Promise<import("./types").UserProfileResult> {
     const variables = {
       screen_name: screenName,
+      screenName,
+      withIdentity: true,
       withSafetyModeUserFields: true,
       withSuperFollowsUserFields: true,
     };
@@ -3664,98 +2512,25 @@ export class XClient {
             };
           }
 
-          const data = (await response.json()) as {
-            data?: {
-              user?: {
-                result?: {
-                  __typename?: string;
-                  rest_id?: string;
-                  id?: string;
-                  is_blue_verified?: boolean;
-                  legacy?: {
-                    screen_name?: string;
-                    name?: string;
-                    description?: string;
-                    followers_count?: number;
-                    friends_count?: number;
-                    profile_image_url_https?: string;
-                    profile_banner_url?: string;
-                    location?: string;
-                    created_at?: string;
-                    url?: string;
-                    following?: boolean;
-                    muting?: boolean;
-                    entities?: {
-                      url?: {
-                        urls?: Array<{
-                          url?: string;
-                          expanded_url?: string;
-                          display_url?: string;
-                        }>;
-                      };
-                    };
-                  };
-                };
-              };
-            };
-            errors?: Array<{ message: string }>;
-          };
-
-          if (data.errors && data.errors.length > 0) {
-            return {
-              success: false as const,
-              error: data.errors.map((e) => e.message).join(", "),
-              had404,
-            };
-          }
-
-          const result = data.data?.user?.result;
+          const data = (await response.json()) as ProfileResponse;
+          const result =
+            data.data?.user_result_by_screen_name?.result ??
+            data.data?.user?.result;
           if (!result || result.__typename === "UserUnavailable") {
             return {
               success: false as const,
-              error: "User not found or unavailable",
+              error:
+                data.errors?.map((e) => e.message).join(", ") ||
+                "User not found or unavailable",
               had404,
             };
           }
 
-          // Some query IDs return incomplete data (missing name, screen_name, profile_image)
-          // If essential fields are missing, try the next query ID
-          if (!result.legacy?.screen_name || !result.legacy?.name) {
+          const user = mapProfile(result);
+          if (!user) {
             lastError = "Incomplete user data";
             continue;
           }
-
-          // Extract website URL from entities (expanded URL is more useful)
-          const websiteUrl =
-            result.legacy?.entities?.url?.urls?.[0]?.expanded_url ||
-            result.legacy?.url;
-
-          // Get higher resolution profile image (replace _normal with _400x400)
-          // URL may have query params, so don't anchor to end with $
-          const rawProfileImageUrl = result.legacy?.profile_image_url_https;
-          const profileImageUrl = rawProfileImageUrl
-            ? rawProfileImageUrl.replace(
-                /_normal\.(jpg|jpeg|png|gif|webp)/i,
-                "_400x400.$1"
-              )
-            : undefined;
-
-          const user: import("./types").UserProfileData = {
-            id: result.rest_id || result.id || "",
-            username: result.legacy?.screen_name || screenName,
-            name: result.legacy?.name || screenName,
-            description: result.legacy?.description,
-            followersCount: result.legacy?.followers_count,
-            followingCount: result.legacy?.friends_count,
-            isBlueVerified: result.is_blue_verified,
-            profileImageUrl,
-            bannerImageUrl: result.legacy?.profile_banner_url,
-            location: result.legacy?.location || undefined,
-            websiteUrl,
-            createdAt: result.legacy?.created_at,
-            following: result.legacy?.following ?? false,
-            muting: result.legacy?.muting ?? false,
-          };
 
           return { success: true as const, user, had404 };
         } catch (error) {
@@ -3775,7 +2550,19 @@ export class XClient {
       return { success: true, user: firstAttempt.user };
     }
 
-    if (firstAttempt.had404) {
+    if (firstAttempt.had404 && firstAttempt.error === "HTTP 404") {
+      this.pageQueryIds.delete("UserByScreenName");
+      const page = await this.readFallbackPage({
+        type: "profile",
+        username: screenName,
+      });
+      if (page.error) return { success: false, error: page.error };
+      for (const { data } of page.results.reverse()) {
+        const profile = data.user_result_by_screen_name?.result;
+        const user = profile && mapProfile(profile);
+        if (user?.username.toLowerCase() === screenName.toLowerCase())
+          return { success: true, user };
+      }
       await this.refreshQueryIds();
       const secondAttempt = await tryOnce();
       if (secondAttempt.success) {
@@ -3838,41 +2625,18 @@ export class XClient {
             screen_name?: string;
             name?: string;
           };
-          extended_entities?: {
-            media?: Array<{
-              id_str?: string;
-              type: "photo" | "video" | "animated_gif";
-              media_url_https: string;
-              original_info?: { width?: number; height?: number };
-              video_info?: {
-                variants: Array<{
-                  bitrate?: number;
-                  content_type: string;
-                  url: string;
-                }>;
-              };
-            }>;
-          };
+          extended_entities?: NonNullable<
+            GraphqlTweetResult["legacy"]
+          >["extended_entities"];
+          possibly_sensitive?: boolean;
         }>;
 
         const tweets: import("./types").TweetData[] = [];
         for (const tweet of data) {
           const id = tweet.id_str;
-          const text = tweet.full_text || tweet.text;
-          if (!id || !text) continue;
-
-          const media = tweet.extended_entities?.media?.map((m) => ({
-            id: m.id_str || "",
-            type: m.type,
-            url: m.media_url_https,
-            width: m.original_info?.width,
-            height: m.original_info?.height,
-            videoVariants: m.video_info?.variants?.map((v) => ({
-              bitrate: v.bitrate,
-              contentType: v.content_type,
-              url: v.url,
-            })),
-          }));
+          const text = tweet.full_text || tweet.text || "";
+          const media = extractMedia(tweet);
+          if (!id || (!text && !media)) continue;
 
           tweets.push({
             id,
@@ -3911,7 +2675,8 @@ export class XClient {
    */
   async getUserTweets(
     userId: string,
-    count = 20
+    count = 20,
+    screenName?: string
   ): Promise<import("./types").UserTweetsResult> {
     const variables = {
       userId,
@@ -3927,105 +2692,32 @@ export class XClient {
       withArticlePlainText: false,
     };
 
-    const tryOnce = async () => {
-      let lastError: string | undefined;
-      let had404 = false;
-      const queryIds = await this.getUserTweetsQueryIds();
-
-      for (const queryId of queryIds) {
-        const params = new URLSearchParams({
-          variables: JSON.stringify(variables),
-          features: JSON.stringify(features),
-          fieldToggles: JSON.stringify(fieldToggles),
-        });
-        const url = `${X_API_BASE}/${queryId}/UserTweets?${params.toString()}`;
-
-        try {
-          const response = await this.fetchWithTimeout(url, {
-            method: "GET",
-            headers: this.getHeaders(),
-          });
-
-          if (response.status === 404) {
-            had404 = true;
-            lastError = `HTTP ${response.status}`;
-            continue;
-          }
-
-          if (!response.ok) {
-            const text = await response.text();
-            return {
-              success: false as const,
-              error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-              had404,
-            };
-          }
-
-          // biome-ignore lint/suspicious/noExplicitAny: X API response varies
-          const data = (await response.json()) as any;
-
-          if (data.errors && data.errors.length > 0) {
-            return {
-              success: false as const,
-              error: data.errors
-                .map((e: { message: string }) => e.message)
-                .join(", "),
-              had404,
-            };
-          }
-
-          // Try multiple possible response paths
-          const instructions =
-            data.data?.user?.result?.timeline_v2?.timeline?.instructions ||
-            data.data?.user?.result?.timeline?.timeline?.instructions;
-
-          if (!instructions) {
-            lastError = "No instructions found in response";
-            continue;
-          }
-
-          const tweets = this.parseTweetsFromInstructions(
-            instructions,
-            this.quoteDepth
-          );
-
-          return { success: true as const, tweets, had404 };
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false as const,
-        error: lastError ?? "Unknown error fetching user tweets",
-        had404,
-      };
-    };
-
-    const firstAttempt = await tryOnce();
-    if (firstAttempt.success && firstAttempt.tweets.length > 0) {
-      return { success: true, tweets: firstAttempt.tweets };
-    }
-
-    if (firstAttempt.had404) {
-      await this.refreshQueryIds();
-      const secondAttempt = await tryOnce();
-      if (secondAttempt.success && secondAttempt.tweets.length > 0) {
-        return { success: true, tweets: secondAttempt.tweets };
+    const result = await this.fetchTimeline(
+      "UserTweets",
+      variables,
+      features,
+      fieldToggles
+    );
+    if (result.success || !result.error.startsWith("HTTP 404")) return result;
+    if (screenName) {
+      const page = await this.readFallbackPage({
+        type: "profile",
+        username: screenName,
+      });
+      if (page.error) return { success: false, error: page.error };
+      for (const { data } of page.results) {
+        const instructions = timelineInstructions("UserTweets", data);
+        if (instructions)
+          return {
+            success: true,
+            tweets: parseTweetsFromInstructions(
+              instructions,
+              this.quoteDepth
+            ).slice(0, count),
+          };
       }
     }
-
-    // Fallback to REST API
-    const restResult = await this.getUserTweetsViaRest(userId, count);
-    if (restResult.success) {
-      return restResult;
-    }
-
-    return {
-      success: false,
-      error:
-        firstAttempt.error ?? restResult.error ?? "Failed to fetch user tweets",
-    };
+    return this.getUserTweetsViaRest(userId, count);
   }
 
   /**
@@ -4053,94 +2745,7 @@ export class XClient {
 
     const features = this.buildTimelineFeatures();
 
-    const tryOnce = async () => {
-      let lastError: string | undefined;
-      let had404 = false;
-      const queryIds = await this.getLikesQueryIds();
-
-      for (const queryId of queryIds) {
-        const params = new URLSearchParams({
-          variables: JSON.stringify(variables),
-          features: JSON.stringify(features),
-        });
-        const url = `${X_API_BASE}/${queryId}/Likes?${params.toString()}`;
-
-        try {
-          const response = await this.fetchWithTimeout(url, {
-            method: "GET",
-            headers: this.getHeaders(),
-          });
-
-          if (response.status === 404) {
-            had404 = true;
-            lastError = `HTTP ${response.status}`;
-            continue;
-          }
-
-          if (!response.ok) {
-            const text = await response.text();
-            return {
-              success: false as const,
-              error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-              had404,
-            };
-          }
-
-          // biome-ignore lint/suspicious/noExplicitAny: X API response varies
-          const data = (await response.json()) as any;
-
-          if (data.errors && data.errors.length > 0) {
-            return {
-              success: false as const,
-              error: data.errors
-                .map((e: { message: string }) => e.message)
-                .join(", "),
-              had404,
-            };
-          }
-
-          // Likes endpoint uses different response path than UserTweets
-          const instructions =
-            data.data?.user?.result?.timeline?.timeline?.instructions;
-
-          if (!instructions) {
-            lastError = "No instructions found in response";
-            continue;
-          }
-
-          const tweets = this.parseTweetsFromInstructions(
-            instructions,
-            this.quoteDepth
-          );
-
-          return { success: true as const, tweets, had404 };
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false as const,
-        error: lastError ?? "Unknown error fetching likes",
-        had404,
-      };
-    };
-
-    const firstAttempt = await tryOnce();
-    if (firstAttempt.success) {
-      return { success: true, tweets: firstAttempt.tweets };
-    }
-
-    if (firstAttempt.had404) {
-      await this.refreshQueryIds();
-      const secondAttempt = await tryOnce();
-      if (secondAttempt.success) {
-        return { success: true, tweets: secondAttempt.tweets };
-      }
-      return { success: false, error: secondAttempt.error };
-    }
-
-    return { success: false, error: firstAttempt.error };
+    return this.fetchTimeline("Likes", variables, features);
   }
 
   /**
@@ -4170,108 +2775,14 @@ export class XClient {
       withArticlePlainText: false,
     };
 
-    const tryOnce = async () => {
-      let lastError: string | undefined;
-      let had404 = false;
-      const queryIds = await this.getUserRepliesQueryIds();
-
-      for (const queryId of queryIds) {
-        const params = new URLSearchParams({
-          variables: JSON.stringify(variables),
-          features: JSON.stringify(features),
-          fieldToggles: JSON.stringify(fieldToggles),
-        });
-        const url = `${X_API_BASE}/${queryId}/UserTweetsAndReplies?${params.toString()}`;
-
-        try {
-          const response = await this.fetchWithTimeout(url, {
-            method: "GET",
-            headers: this.getHeaders(),
-          });
-
-          if (response.status === 404) {
-            had404 = true;
-            lastError = `HTTP ${response.status}`;
-            continue;
-          }
-
-          if (!response.ok) {
-            const text = await response.text();
-            return {
-              success: false as const,
-              error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-              had404,
-            };
-          }
-
-          // biome-ignore lint/suspicious/noExplicitAny: X API response varies
-          const data = (await response.json()) as any;
-
-          if (data.errors && data.errors.length > 0) {
-            return {
-              success: false as const,
-              error: data.errors
-                .map((e: { message: string }) => e.message)
-                .join(", "),
-              had404,
-            };
-          }
-
-          const instructions =
-            data.data?.user?.result?.timeline_v2?.timeline?.instructions ||
-            data.data?.user?.result?.timeline?.timeline?.instructions;
-
-          if (!instructions) {
-            lastError = "No instructions found in response";
-            continue;
-          }
-
-          const tweets = this.parseTweetsFromInstructions(
-            instructions,
-            this.quoteDepth
-          );
-
-          return { success: true as const, tweets, had404 };
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false as const,
-        error: lastError ?? "Unknown error fetching user replies",
-        had404,
-      };
-    };
-
-    const firstAttempt = await tryOnce();
-    if (firstAttempt.success && firstAttempt.tweets.length > 0) {
-      return { success: true, tweets: firstAttempt.tweets };
-    }
-
-    if (firstAttempt.had404) {
-      await this.refreshQueryIds();
-      const secondAttempt = await tryOnce();
-      if (secondAttempt.success && secondAttempt.tweets.length > 0) {
-        return { success: true, tweets: secondAttempt.tweets };
-      }
-    }
-
-    // Fallback: use search API with screenName
-    const searchResult = await this.getUserRepliesViaSearch(
-      userId,
-      count,
-      screenName
+    const result = await this.fetchTimeline(
+      "UserTweetsAndReplies",
+      variables,
+      features,
+      fieldToggles
     );
-    if (searchResult.success) {
-      return searchResult;
-    }
-
-    return {
-      success: firstAttempt.success,
-      tweets: firstAttempt.success ? firstAttempt.tweets : undefined,
-      error: firstAttempt.success ? undefined : firstAttempt.error,
-    };
+    if (result.success || !result.error.startsWith("HTTP 404")) return result;
+    return this.getUserRepliesViaSearch(userId, count, screenName);
   }
 
   /**
@@ -4366,94 +2877,7 @@ export class XClient {
       withArticlePlainText: false,
     };
 
-    const tryOnce = async () => {
-      let lastError: string | undefined;
-      let had404 = false;
-      const queryIds = await this.getUserMediaQueryIds();
-
-      for (const queryId of queryIds) {
-        const params = new URLSearchParams({
-          variables: JSON.stringify(variables),
-          features: JSON.stringify(features),
-          fieldToggles: JSON.stringify(fieldToggles),
-        });
-        const url = `${X_API_BASE}/${queryId}/UserMedia?${params.toString()}`;
-
-        try {
-          const response = await this.fetchWithTimeout(url, {
-            method: "GET",
-            headers: this.getHeaders(),
-          });
-
-          if (response.status === 404) {
-            had404 = true;
-            lastError = `HTTP ${response.status}`;
-            continue;
-          }
-
-          if (!response.ok) {
-            const text = await response.text();
-            return {
-              success: false as const,
-              error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-              had404,
-            };
-          }
-
-          // biome-ignore lint/suspicious/noExplicitAny: X API response varies
-          const data = (await response.json()) as any;
-
-          if (data.errors && data.errors.length > 0) {
-            return {
-              success: false as const,
-              error: data.errors
-                .map((e: { message: string }) => e.message)
-                .join(", "),
-              had404,
-            };
-          }
-
-          const instructions =
-            data.data?.user?.result?.timeline_v2?.timeline?.instructions ||
-            data.data?.user?.result?.timeline?.timeline?.instructions;
-
-          if (!instructions) {
-            lastError = "No instructions found in response";
-            continue;
-          }
-
-          const tweets = this.parseTweetsFromInstructions(
-            instructions,
-            this.quoteDepth
-          );
-
-          return { success: true as const, tweets, had404 };
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false as const,
-        error: lastError ?? "Unknown error fetching user media",
-        had404,
-      };
-    };
-
-    const firstAttempt = await tryOnce();
-    if (firstAttempt.success) {
-      return { success: true, tweets: firstAttempt.tweets };
-    }
-
-    if (firstAttempt.had404) {
-      await this.refreshQueryIds();
-      const secondAttempt = await tryOnce();
-      if (secondAttempt.success) {
-        return { success: true, tweets: secondAttempt.tweets };
-      }
-    }
-
-    return { success: false, error: firstAttempt.error };
+    return this.fetchTimeline("UserMedia", variables, features, fieldToggles);
   }
 
   /**
@@ -4477,94 +2901,12 @@ export class XClient {
       withArticlePlainText: false,
     };
 
-    const tryOnce = async () => {
-      let lastError: string | undefined;
-      let had404 = false;
-      const queryIds = await this.getUserHighlightsQueryIds();
-
-      for (const queryId of queryIds) {
-        const params = new URLSearchParams({
-          variables: JSON.stringify(variables),
-          features: JSON.stringify(features),
-          fieldToggles: JSON.stringify(fieldToggles),
-        });
-        const url = `${X_API_BASE}/${queryId}/UserHighlightsTweets?${params.toString()}`;
-
-        try {
-          const response = await this.fetchWithTimeout(url, {
-            method: "GET",
-            headers: this.getHeaders(),
-          });
-
-          if (response.status === 404) {
-            had404 = true;
-            lastError = `HTTP ${response.status}`;
-            continue;
-          }
-
-          if (!response.ok) {
-            const text = await response.text();
-            return {
-              success: false as const,
-              error: `HTTP ${response.status}: ${text.slice(0, 200)}`,
-              had404,
-            };
-          }
-
-          // biome-ignore lint/suspicious/noExplicitAny: X API response varies
-          const data = (await response.json()) as any;
-
-          if (data.errors && data.errors.length > 0) {
-            return {
-              success: false as const,
-              error: data.errors
-                .map((e: { message: string }) => e.message)
-                .join(", "),
-              had404,
-            };
-          }
-
-          const instructions =
-            data.data?.user?.result?.timeline_v2?.timeline?.instructions ||
-            data.data?.user?.result?.timeline?.timeline?.instructions;
-
-          if (!instructions) {
-            lastError = "No instructions found in response";
-            continue;
-          }
-
-          const tweets = this.parseTweetsFromInstructions(
-            instructions,
-            this.quoteDepth
-          );
-
-          return { success: true as const, tweets, had404 };
-        } catch (error) {
-          lastError = error instanceof Error ? error.message : String(error);
-        }
-      }
-
-      return {
-        success: false as const,
-        error: lastError ?? "Unknown error fetching user highlights",
-        had404,
-      };
-    };
-
-    const firstAttempt = await tryOnce();
-    if (firstAttempt.success) {
-      return { success: true, tweets: firstAttempt.tweets };
-    }
-
-    if (firstAttempt.had404) {
-      await this.refreshQueryIds();
-      const secondAttempt = await tryOnce();
-      if (secondAttempt.success) {
-        return { success: true, tweets: secondAttempt.tweets };
-      }
-    }
-
-    return { success: false, error: firstAttempt.error };
+    return this.fetchTimeline(
+      "UserHighlightsTweets",
+      variables,
+      features,
+      fieldToggles
+    );
   }
 
   /**

@@ -92,3 +92,45 @@ export function formatCountdown(seconds: number): string {
   const secs = seconds % 60;
   return mins > 0 ? `${mins}m ${secs}s` : `${secs}s`;
 }
+
+/** Bound the space above a photo by terminal rows. Prefer breaking at a
+ * word boundary, keeping Unicode characters intact even on narrow panes. */
+export function previewText(
+  text: string,
+  columns: number,
+  lines: number
+): string {
+  const limit = Math.max(1, columns);
+  let used = 0;
+  let row = 1;
+  let end = 0;
+  for (const part of text.matchAll(/\n|[^\S\n]+|\S+/gu)) {
+    const word = part[0];
+    if (word === "\n") {
+      if (++row > lines) break;
+      used = 0;
+      end++;
+      continue;
+    }
+    const width = Bun.stringWidth(word);
+    if (used > 0 && used + width > limit) {
+      if (++row > lines) break;
+      used = 0;
+    }
+    if (width > limit) {
+      for (const char of word) {
+        const cells = Bun.stringWidth(char);
+        if (used + cells > limit) {
+          if (++row > lines) return text.slice(0, end).trimEnd();
+          used = 0;
+        }
+        used += cells;
+        end += char.length;
+      }
+    } else {
+      used += width;
+      end += word.length;
+    }
+  }
+  return end === text.length ? text : text.slice(0, end).trimEnd();
+}

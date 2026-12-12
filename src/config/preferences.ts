@@ -71,6 +71,15 @@ export function loadPreferences(): LoadPreferencesResult {
   // Parse TOML
   const parsed = parseToml(content);
 
+  const inline = parsed["media"]?.["inline"];
+  if (inline === "true" || inline === "false") {
+    preferences.media.inline = inline === "true";
+  } else if (inline !== undefined) {
+    warnings.push(
+      "Invalid media.inline. Use true or false. Using default true."
+    );
+  }
+
   // Validate [timeline] section
   const timeline = parsed["timeline"];
   if (timeline) {

@@ -63,3 +63,12 @@ export const QUERY_IDS: Record<OperationName, string> = {
   ...FALLBACK_QUERY_IDS,
   ...(queryIdsJson as Partial<Record<OperationName, string>>),
 };
+
+/** Older deployments can briefly use a different operation ID. */
+export const ALTERNATE_QUERY_IDS: Partial<Record<OperationName, string[]>> = {
+  HomeTimeline: ["V7xdnRnvW6a8vIsMr9xK7A"],
+  HomeLatestTimeline: ["zhX91JE87mWvfprhYE97xA"],
+  Bookmarks: ["tmd4ifV8RHltzn8ymGg1aw"],
+  BookmarkFolderTimeline: ["KJIQpsvxrTfRIlbaRIySHQ"],
+  UserTweets: ["V1ze5q3ijDS1VeLwLY0m7g", "LNhjy8t3XpIrBYM-ms7sPQ"],
+};

@@ -2,14 +2,15 @@
  * ExitConfirmationContent - Dialog content for confirming app exit with logout option
  *
  * Shows options: Logout and exit, Just exit, Cancel
- * Uses @opentui-ui/dialog for async dialog management.
+ * Uses the shared dialog provider.
  */
+
+import { useState } from "react";
 
 import {
   useDialogKeyboard,
   type ChoiceContext,
-} from "@opentui-ui/dialog/react";
-import { useState } from "react";
+} from "@/contexts/DialogContext";
 
 const OPTIONS = ["Logout and exit", "Just exit", "Cancel"] as const;
 const OPTION_COUNT = OPTIONS.length;

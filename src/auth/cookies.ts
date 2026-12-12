@@ -3,7 +3,7 @@
  * Delegates to @steipete/sweet-cookie for Safari/Chrome/Firefox reads.
  */
 
-import { getCookies } from "@steipete/sweet-cookie";
+import { getCookies } from "../../vendor/sweet-cookie/dist/index.js";
 
 export interface XCookies {
   authToken: string | null;

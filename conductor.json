@@ -6,13 +6,8 @@
     "repos": [
       {
         "name": "opentui",
-        "url": "https://github.com/sst/opentui",
+        "url": "https://github.com/anomalyco/opentui",
         "description": "OpenTUI framework (core + react)"
-      },
-      {
-        "name": "bird",
-        "url": "https://github.com/steipete/bird",
-        "description": "X API client reference implementation"
       },
       {
         "name": "x-client-transaction-id",

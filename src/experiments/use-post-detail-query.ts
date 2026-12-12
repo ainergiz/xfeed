@@ -18,6 +18,8 @@ import { useEffect, useMemo } from "react";
 import type { XClient } from "@/api/client";
 import type { ApiError, TweetData } from "@/api/types";
 
+import { nextCursor } from "@/api/timeline";
+
 import { queryKeys } from "./query-client";
 
 interface RepliesPage {
@@ -149,7 +151,7 @@ export function usePostDetailQuery({
     queryFn: async ({ pageParam }) => {
       return fetchRepliesPage(client, tweet.id, pageParam);
     },
-    getNextPageParam: (lastPage) => lastPage.nextCursor,
+    getNextPageParam: nextCursor,
     initialPageParam: undefined as string | undefined,
   });
 

@@ -10,6 +10,7 @@ import type { TweetData } from "@/api/types";
 
 import { ThreadViewPrototype } from "@/components/ThreadView.prototype";
 import { useThreadQuery } from "@/experiments/use-thread-query";
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 import { colors } from "@/lib/colors";
 
 interface ThreadScreenProps {
@@ -35,6 +36,13 @@ export function ThreadScreen({
       tweet,
       maxAncestorDepth: 10,
     });
+
+  useFocusedKeyboard(
+    focused && !!(loadingAncestors || loadingReplies || error),
+    (key) => {
+      if (["escape", "h", "backspace"].includes(key.name)) onBack?.();
+    }
+  );
 
   // Show loading state
   if (loadingAncestors || loadingReplies) {

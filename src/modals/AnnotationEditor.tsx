@@ -1,7 +1,7 @@
 /**
  * AnnotationEditor - Modal for adding/editing bookmark annotations
  *
- * Uses @opentui-ui/dialog for async dialog management.
+ * Uses the shared dialog provider.
  * Features:
  * - Multi-line text input (500 character limit)
  * - Enter to submit, Esc to cancel
@@ -9,12 +9,12 @@
  * - Character count display
  */
 
+import { useState } from "react";
+
 import {
   useDialogKeyboard,
   type PromptContext,
-} from "@opentui-ui/dialog/react";
-import { useState } from "react";
-
+} from "@/contexts/DialogContext";
 import { colors } from "@/lib/colors";
 
 const MAX_ANNOTATION_LENGTH = 500;
@@ -113,7 +113,7 @@ export function AnnotationEditorContent({
         paddingBottom={1}
         flexDirection="row"
         gap={1}
-        width={56}
+        width="100%"
       >
         <text fg={dialogColors.accent}>+</text>
         <text fg={dialogColors.textPrimary}>
@@ -130,7 +130,7 @@ export function AnnotationEditorContent({
         paddingBottom={1}
         flexDirection="column"
         gap={1}
-        width={56}
+        width="100%"
       >
         {/* Input field - wrapped in bordered box for proper styling */}
         <box
@@ -176,7 +176,7 @@ export function AnnotationEditorContent({
         paddingBottom={1}
         flexDirection="row"
         gap={2}
-        width={56}
+        width="100%"
       >
         <text fg={dialogColors.textMuted}>Enter</text>
         <text fg={dialogColors.textSecondary}>save</text>

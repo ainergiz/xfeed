@@ -3,22 +3,13 @@
  */
 
 import { spawn } from "node:child_process";
-import { mkdir, writeFile, unlink } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { homedir, platform, tmpdir } from "node:os";
-import { join, extname } from "node:path";
+import { join } from "node:path";
 
 import type { MediaItem, UrlEntity } from "@/api/types";
 
-/**
- * Default headers for fetching media from X CDN
- * Helps avoid 403 errors from hotlinking protection
- */
-const MEDIA_FETCH_HEADERS = {
-  "User-Agent":
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-  Referer: "https://x.com/",
-  Accept: "image/webp,image/apng,image/*,*/*;q=0.8",
-};
+import { imageUrl, loadImage } from "./images";
 
 /**
  * Result type for media operations
@@ -106,29 +97,6 @@ function isUrlSafeToOpen(url: string): boolean {
 }
 
 /**
- * Get the best video URL (highest quality MP4)
- */
-function getBestVideoUrl(media: MediaItem): string {
-  if (media.videoVariants && media.videoVariants.length > 0) {
-    // videoVariants are already sorted by bitrate descending in extractMedia
-    return media.videoVariants[0]?.url ?? media.url;
-  }
-  return media.url;
-}
-
-/**
- * Get file extension from URL or media type
- */
-function getExtension(media: MediaItem): string {
-  if (media.type === "photo") {
-    const urlExt = extname(media.url.split("?")[0] ?? "");
-    return urlExt || ".jpg";
-  }
-  // Videos and GIFs are MP4
-  return ".mp4";
-}
-
-/**
  * Open a URL in the default browser
  * Only allows http/https URLs for security (blocks file://, javascript:, etc.)
  */
@@ -153,375 +121,158 @@ export async function openInBrowser(url: string): Promise<void> {
   });
 }
 
-/**
- * Preview media using Quick Look (macOS) or browser fallback
- *
- * - Photos on macOS: Download to temp, open with qlmanage -p
- * - Photos on Linux: Open URL with xdg-open (opens in browser)
- * - Videos/GIFs: Always open in browser
- */
+/** The CDN path does not always have an extension. Derive it from a known
+ * image type, never from arbitrary path text in a post. */
+function imageExtension(url: string, contentType?: string | null) {
+  const { pathname, searchParams } = new URL(url);
+  const format =
+    contentType?.match(/^image\/(jpe?g|png|gif|webp)\b/i)?.[1] ??
+    searchParams.get("format") ??
+    pathname.match(/\.(\w+)$/)?.[1] ??
+    "";
+  return /^(png|gif|webp)$/i.test(format) ? format.toLowerCase() : "jpg";
+}
+
+/** A video poster is a still image. Never save it under an MP4 extension. */
+function videoUrl(media: MediaItem): string | undefined {
+  for (const variant of media.videoVariants ?? []) {
+    if (variant.contentType !== "video/mp4" || !URL.canParse(variant.url))
+      continue;
+    const url = new URL(variant.url);
+    if (
+      url.origin === "https://video.twimg.com" &&
+      !url.username &&
+      !url.password
+    )
+      return url.href;
+  }
+}
+
+/** Open the current attachment outside the TUI on explicit request. */
 export async function previewMedia(
   media: MediaItem,
-  tweetId: string,
-  index: number
+  tweetId: string
 ): Promise<MediaResult> {
-  const os = platform();
-
-  // Videos and GIFs always open in browser
-  if (media.type === "video" || media.type === "animated_gif") {
-    const videoUrl = getBestVideoUrl(media);
+  const photo = media.type === "photo";
+  const url = photo ? imageUrl(media.url, "large") : videoUrl(media);
+  if (!url && (photo || !/^\d+$/.test(tweetId))) {
+    return { success: false, error: "Media unavailable" };
+  }
+  if (!photo || platform() !== "darwin") {
     try {
-      await openInBrowser(videoUrl);
-      return { success: true, message: "Opened video in browser" };
+      await openInBrowser(url ?? `https://x.com/i/status/${tweetId}`);
+      return { success: true, message: "Opened in browser" };
     } catch {
       return { success: false, error: "Failed to open browser" };
     }
   }
 
-  // Photos on macOS: Quick Look
-  if (os === "darwin") {
-    try {
-      // Download to temp file
-      const ext = getExtension(media);
-      const tempPath = join(tmpdir(), `xfeed_${tweetId}_${index}${ext}`);
-
-      const response = await fetch(media.url, { headers: MEDIA_FETCH_HEADERS });
-      if (!response.ok) {
-        return { success: false, error: `Download failed: ${response.status}` };
-      }
-
-      const buffer = await response.arrayBuffer();
-      await writeFile(tempPath, Buffer.from(buffer));
-
-      // Open with Quick Look
-      return new Promise((resolve) => {
-        const child = spawn("qlmanage", ["-p", tempPath], {
-          stdio: "ignore",
-        });
-
-        child.on("close", () => {
-          // Clean up temp file after Quick Look closes
-          unlink(tempPath).catch(() => {});
-          resolve({ success: true, message: "Closed Quick Look" });
-        });
-
-        child.on("error", () => {
-          resolve({ success: false, error: "Failed to open Quick Look" });
-        });
-      });
-    } catch {
-      return { success: false, error: "Failed to preview image" };
-    }
-  }
-
-  // Linux/other: Open URL in browser
+  let folder: string | undefined;
   try {
-    await openInBrowser(media.url);
-    return { success: true, message: "Opened image in browser" };
+    const bytes = await loadImage(media.url, "large");
+    folder = await mkdtemp(join(tmpdir(), "xfeed-"));
+    const path = join(folder, `image.${imageExtension(media.url)}`);
+    await Bun.write(path, bytes);
+    const child = Bun.spawn(["qlmanage", "-p", path], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    if ((await child.exited) !== 0) throw new Error("Quick Look failed");
+    return { success: true, message: "Closed Quick Look" };
   } catch {
-    return { success: false, error: "Failed to open browser" };
+    return { success: false, error: "Failed to preview image" };
+  } finally {
+    if (folder)
+      await rm(folder, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-/**
- * Preview all media in slideshow mode using Quick Look (macOS)
- *
- * - Photos on macOS: Download all to temp, open with qlmanage -p (slideshow)
- * - Photos on Linux/Windows: Open first image in browser (slideshow not supported)
- * - Videos/GIFs: Opened separately in browser
- *
- * @param startIndex - Index to start the slideshow at (Quick Look will show this first)
- */
-export async function previewAllMedia(
-  mediaItems: MediaItem[],
-  tweetId: string,
-  startIndex = 0
-): Promise<MediaResult> {
-  const os = platform();
-
-  // Separate photos from videos/GIFs
-  const photos = mediaItems.filter((m) => m.type === "photo");
-  const videos = mediaItems.filter(
-    (m) => m.type === "video" || m.type === "animated_gif"
-  );
-
-  // Open videos/GIFs in browser (Quick Look doesn't handle them well)
-  // Limit to 3 videos to avoid opening too many browser tabs
-  // TODO: Investigate if X actually allows multiple videos per tweet - this may never happen
-  const videosToOpen = videos.slice(0, 3);
-  for (const video of videosToOpen) {
-    const videoUrl = getBestVideoUrl(video);
-    try {
-      await openInBrowser(videoUrl);
-    } catch {
-      // Continue even if one fails
-    }
-  }
-
-  // If no photos, we're done
-  if (photos.length === 0) {
-    if (videosToOpen.length > 0) {
-      return {
-        success: true,
-        message:
-          videosToOpen.length === 1
-            ? "Opened video in browser"
-            : `Opened ${videosToOpen.length} videos in browser`,
-      };
-    }
-    return { success: false, error: "No media to preview" };
-  }
-
-  // Photos on macOS: Quick Look slideshow
-  if (os === "darwin") {
-    const tempPaths: string[] = [];
-
-    try {
-      // Download all photos to temp files
-      for (let i = 0; i < photos.length; i++) {
-        const photo = photos[i];
-        if (!photo) continue;
-
-        const ext = getExtension(photo);
-        const tempPath = join(tmpdir(), `xfeed_${tweetId}_${i}${ext}`);
-
-        const response = await fetch(photo.url, {
-          headers: MEDIA_FETCH_HEADERS,
-        });
-        if (!response.ok) {
-          continue; // Skip failed downloads
-        }
-
-        const buffer = await response.arrayBuffer();
-        await writeFile(tempPath, Buffer.from(buffer));
-        tempPaths.push(tempPath);
-      }
-
-      if (tempPaths.length === 0) {
-        return { success: false, error: "Failed to download images" };
-      }
-
-      // Reorder paths so startIndex is first (Quick Look shows first file initially)
-      const photoStartIndex = Math.min(startIndex, tempPaths.length - 1);
-      const reorderedPaths = [
-        ...tempPaths.slice(photoStartIndex),
-        ...tempPaths.slice(0, photoStartIndex),
-      ];
-
-      // Open with Quick Look slideshow
-      return new Promise((resolve) => {
-        const child = spawn("qlmanage", ["-p", ...reorderedPaths], {
-          stdio: "ignore",
-        });
-
-        child.on("close", () => {
-          // Clean up all temp files after Quick Look closes
-          for (const tempPath of tempPaths) {
-            unlink(tempPath).catch(() => {});
-          }
-          resolve({ success: true, message: "Closed Quick Look" });
-        });
-
-        child.on("error", () => {
-          // Clean up on error too
-          for (const tempPath of tempPaths) {
-            unlink(tempPath).catch(() => {});
-          }
-          resolve({ success: false, error: "Failed to open Quick Look" });
-        });
-      });
-    } catch {
-      // Clean up any downloaded files on error
-      for (const tempPath of tempPaths) {
-        unlink(tempPath).catch(() => {});
-      }
-      return { success: false, error: "Failed to preview images" };
-    }
-  }
-
-  // Linux/Windows: Open first image in browser (no slideshow support yet)
-  // TODO: Add feh/sxiv support for Linux (#181)
-  const firstPhoto = photos[0];
-  if (firstPhoto) {
-    try {
-      await openInBrowser(firstPhoto.url);
-      return {
-        success: true,
-        message:
-          photos.length > 1
-            ? "Opened first image in browser (slideshow not supported)"
-            : "Opened image in browser",
-      };
-    } catch {
-      return { success: false, error: "Failed to open browser" };
-    }
-  }
-
-  return { success: false, error: "No images to preview" };
-}
-
-/**
- * Preview an image URL using Quick Look (macOS) or browser fallback
- * Used for profile photos and banners
- */
-export async function previewImageUrl(
-  url: string,
-  name: string
-): Promise<MediaResult> {
-  const os = platform();
-
-  // On macOS: Quick Look
-  if (os === "darwin") {
-    try {
-      // Determine extension from URL
-      const urlPath = url.split("?")[0] ?? "";
-      const ext = extname(urlPath) || ".jpg";
-      const tempPath = join(tmpdir(), `xfeed_${name}${ext}`);
-
-      const response = await fetch(url, { headers: MEDIA_FETCH_HEADERS });
-      if (!response.ok) {
-        return { success: false, error: `Download failed: ${response.status}` };
-      }
-
-      const buffer = await response.arrayBuffer();
-      await writeFile(tempPath, Buffer.from(buffer));
-
-      // Open with Quick Look
-      return new Promise((resolve) => {
-        const child = spawn("qlmanage", ["-p", tempPath], {
-          stdio: "ignore",
-        });
-
-        child.on("close", () => {
-          unlink(tempPath).catch(() => {});
-          resolve({ success: true, message: "Closed Quick Look" });
-        });
-
-        child.on("error", () => {
-          resolve({ success: false, error: "Failed to open Quick Look" });
-        });
-      });
-    } catch {
-      return { success: false, error: "Failed to preview image" };
-    }
-  }
-
-  // Linux/other: Open URL in browser
-  try {
-    await openInBrowser(url);
-    return { success: true, message: "Opened image in browser" };
-  } catch {
-    return { success: false, error: "Failed to open browser" };
-  }
-}
-
-/**
- * Download media to ~/Downloads/xfeed/
- *
- * Filename format: {tweet_id}_{index}.{ext}
- */
+/** Stream the original file to a private staging folder. Link the complete
+ * file into Downloads without overwriting a previous save or a symlink. */
 export async function downloadMedia(
   media: MediaItem,
   tweetId: string,
-  index: number
+  index: number,
+  directory = join(homedir(), "Downloads", "xfeed")
 ): Promise<MediaResult> {
-  const downloadDir = join(homedir(), "Downloads", "xfeed");
-  const ext = getExtension(media);
-  const filename = `${tweetId}_${index}${ext}`;
-  const filepath = join(downloadDir, filename);
+  if (!/^[\w-]+$/.test(tweetId) || !Number.isSafeInteger(index) || index < 0) {
+    return { success: false, error: "Invalid attachment ID" };
+  }
+  const photo = media.type === "photo";
+  const url = photo ? imageUrl(media.url, "orig") : videoUrl(media);
+  if (!url)
+    return {
+      success: false,
+      error: photo ? "Image unavailable" : "No MP4 available",
+    };
 
+  let folder: string | undefined;
   try {
-    // Ensure download directory exists
-    await mkdir(downloadDir, { recursive: true });
-
-    // Get the best URL (for videos, get highest quality)
-    const url =
-      media.type === "video" || media.type === "animated_gif"
-        ? getBestVideoUrl(media)
-        : media.url;
-
-    // Download the file
-    const response = await fetch(url, { headers: MEDIA_FETCH_HEADERS });
-    if (!response.ok) {
-      return { success: false, error: `Download failed: ${response.status}` };
+    await mkdir(directory, { recursive: true });
+    folder = await mkdtemp(join(directory, ".xfeed-"));
+    const response = await fetch(url, {
+      credentials: "omit",
+      redirect: "error",
+      signal: AbortSignal.timeout(120_000),
+    });
+    const type = response.headers.get("content-type");
+    const expected = photo
+      ? /^image\/(jpe?g|png|gif|webp)\b/i
+      : /^video\/mp4\b/i;
+    if (
+      !response.ok ||
+      !response.body ||
+      (type &&
+        !expected.test(type) &&
+        !/^application\/octet-stream\b/i.test(type))
+    ) {
+      await response.body?.cancel();
+      return {
+        success: false,
+        error: response.ok
+          ? "Unsupported media response"
+          : `Download failed (HTTP ${response.status})`,
+      };
     }
 
-    const buffer = await response.arrayBuffer();
-    await writeFile(filepath, Buffer.from(buffer));
-
+    const ext = photo ? imageExtension(url, type) : "mp4";
+    const filename = `${tweetId}_${index}.${ext}`;
+    const staged = join(folder, filename);
+    const written = await Bun.write(staged, response);
+    if (!written) return { success: false, error: "Empty download" };
+    await link(staged, join(directory, filename));
     return { success: true, message: `Saved to ~/Downloads/xfeed/${filename}` };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    return { success: false, error: `Download failed: ${message}` };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      return {
+        success: false,
+        error: "File already exists in ~/Downloads/xfeed/",
+      };
+    }
+    return { success: false, error: "Download failed" };
+  } finally {
+    if (folder)
+      await rm(folder, { recursive: true, force: true }).catch(() => {});
   }
 }
 
-/**
- * Download all media items to ~/Downloads/xfeed/
- *
- * Filename format: {tweet_id}_{index}.{ext}
- */
 export async function downloadAllMedia(
   mediaItems: MediaItem[],
   tweetId: string
 ): Promise<MediaResult> {
-  if (mediaItems.length === 0) {
+  if (!mediaItems.length)
     return { success: false, error: "No media to download" };
+  if (mediaItems.length === 1) return downloadMedia(mediaItems[0]!, tweetId, 0);
+  let saved = 0;
+  for (const [index, item] of mediaItems.entries()) {
+    const result = await downloadMedia(item, tweetId, index);
+    if (result.success) saved++;
   }
-
-  // For single item, use the simpler function
-  if (mediaItems.length === 1) {
-    return downloadMedia(mediaItems[0]!, tweetId, 0);
-  }
-
-  const downloadDir = join(homedir(), "Downloads", "xfeed");
-
-  try {
-    // Ensure download directory exists
-    await mkdir(downloadDir, { recursive: true });
-
-    let successCount = 0;
-    const filenames: string[] = [];
-
-    for (let i = 0; i < mediaItems.length; i++) {
-      const media = mediaItems[i];
-      if (!media) continue;
-
-      const ext = getExtension(media);
-      const filename = `${tweetId}_${i}${ext}`;
-      const filepath = join(downloadDir, filename);
-
-      // Get the best URL (for videos, get highest quality)
-      const url =
-        media.type === "video" || media.type === "animated_gif"
-          ? getBestVideoUrl(media)
-          : media.url;
-
-      try {
-        const response = await fetch(url, { headers: MEDIA_FETCH_HEADERS });
-        if (response.ok) {
-          const buffer = await response.arrayBuffer();
-          await writeFile(filepath, Buffer.from(buffer));
-          successCount++;
-          filenames.push(filename);
-        }
-      } catch {
-        // Continue with other downloads if one fails
-      }
-    }
-
-    if (successCount === 0) {
-      return { success: false, error: "Failed to download any media" };
-    }
-
-    return {
-      success: true,
-      message: `Saved ${successCount} file${successCount > 1 ? "s" : ""} to ~/Downloads/xfeed/`,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "Unknown error";
-    return { success: false, error: `Download failed: ${message}` };
-  }
+  if (!saved) return { success: false, error: "No new files saved" };
+  return {
+    success: true,
+    message: `Saved ${saved}/${mediaItems.length} files to ~/Downloads/xfeed/`,
+  };
 }
 
 /**

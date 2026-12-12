@@ -79,6 +79,20 @@ describe("preferences", () => {
       expect(result.warnings[0]).toContain("for_you, following");
     });
 
+    it("can disable automatic downloads in the media section", () => {
+      setMockFile(true, "[media]\ninline = false");
+      expect(loadPreferences().preferences.media.inline).toBe(false);
+      setMockFile(true, "[media]\ninline = true");
+      expect(loadPreferences().preferences.media.inline).toBe(true);
+    });
+
+    it("warns on invalid inline image preferences", () => {
+      setMockFile(true, "[media]\ninline = invalid");
+      const result = loadPreferences();
+      expect(result.preferences.media.inline).toBe(true);
+      expect(result.warnings[0]).toContain("media.inline");
+    });
+
     it("ignores unknown sections", () => {
       setMockFile(
         true,

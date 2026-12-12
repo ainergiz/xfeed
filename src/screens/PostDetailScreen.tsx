@@ -5,7 +5,6 @@
 
 import type { MouseEvent, ScrollBoxRenderable } from "@opentui/core";
 
-import { useKeyboard } from "@opentui/react";
 import { useState, useRef, useEffect, useCallback } from "react";
 
 import type { XClient } from "@/api/client";
@@ -13,8 +12,10 @@ import type { TweetData } from "@/api/types";
 
 import { Footer, type Keybinding } from "@/components/Footer";
 import { PostCard } from "@/components/PostCard";
+import { PostMedia } from "@/components/PostMedia";
 import { QuotedPostCard } from "@/components/QuotedPostCard";
 import { usePostDetailQuery } from "@/experiments/use-post-detail-query";
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 import { useListNavigation } from "@/hooks/useListNavigation";
 import { colors } from "@/lib/colors";
 import {
@@ -23,14 +24,16 @@ import {
   truncateLines,
   truncateText,
 } from "@/lib/format";
+import { mediaForPost } from "@/lib/images";
 import {
-  previewAllMedia,
   downloadAllMedia,
   openInBrowser,
   fetchLinkMetadata,
   type LinkMetadata,
 } from "@/lib/media";
+import { revealCard } from "@/lib/scroll";
 import { renderTextWithMentions } from "@/lib/text";
+import { useMediaViewer } from "@/modals/MediaViewer";
 
 // Unicode symbols for like/bookmark states
 const HEART_EMPTY = "\u2661"; // ♡
@@ -43,29 +46,6 @@ const FLAG_FILLED = "\u2691"; // ⚑
  */
 function getReplyCardId(tweetId: string): string {
   return `reply-${tweetId}`;
-}
-
-/**
- * Recursively find a child element by ID within a scrollbox
- */
-function findChildById(
-  children: { id?: string; getChildren?: () => unknown[] }[],
-  targetId: string
-): { y: number; height: number } | null {
-  for (const child of children) {
-    if (child.id === targetId) {
-      return child as { y: number; height: number };
-    }
-    if (typeof child.getChildren === "function") {
-      const nested = child.getChildren() as {
-        id?: string;
-        getChildren?: () => unknown[];
-      }[];
-      const found = findChildById(nested, targetId);
-      if (found) return found;
-    }
-  }
-  return null;
 }
 
 // Maximum lines for truncated content view
@@ -165,6 +145,8 @@ export function PostDetailScreen({
     parentTweet,
     replies,
     loadingParent,
+    repliesError,
+    refreshReplies,
     loadingReplies,
     loadingMoreReplies,
     hasMoreReplies,
@@ -197,14 +179,14 @@ export function PostDetailScreen({
     }
   }, [tweet.id]);
 
-  const hasMedia = tweet.media && tweet.media.length > 0;
-  const mediaCount = tweet.media?.length ?? 0;
+  const { viewPost } = useMediaViewer();
+  const hasMedia = mediaForPost(tweet).length > 0;
 
-  const hasLinks = tweet.urls && tweet.urls.length > 0;
+  const hasLinks = !!tweet.urls?.length;
   const linkCount = tweet.urls?.length ?? 0;
   const currentLink = hasLinks ? tweet.urls?.[linkIndex] : undefined;
 
-  const hasMentions = tweet.mentions && tweet.mentions.length > 0;
+  const hasMentions = !!tweet.mentions?.length;
   const mentionCount = tweet.mentions?.length ?? 0;
   const currentMention = hasMentions
     ? tweet.mentions?.[mentionIndex]
@@ -244,39 +226,15 @@ export function PostDetailScreen({
     const selectedReply = replies[selectedReplyIndex];
     if (!selectedReply) return;
 
-    const targetId = getReplyCardId(selectedReply.id);
-    // Use recursive search since PostCards are nested inside boxes
-    const children = scrollbox.getChildren() as {
-      id?: string;
-      getChildren?: () => unknown[];
-    }[];
-    const target = findChildById(children, targetId);
-    if (!target) return;
-
-    // Calculate the element's position relative to the scrollbox viewport
-    const relativeY = target.y - scrollbox.y;
-    const viewportHeight = scrollbox.viewport.height;
-
-    // Scroll margins to keep selected item visible with context
-    const topMargin = Math.max(2, Math.floor(viewportHeight / 8));
-    const bottomMargin = Math.max(4, Math.floor(viewportHeight / 4));
-
-    // If element is below viewport, scroll down
-    if (relativeY + target.height > viewportHeight - bottomMargin) {
-      scrollbox.scrollBy(
-        relativeY + target.height - viewportHeight + bottomMargin
-      );
-    }
-    // If element is above viewport, scroll up
-    else if (relativeY < topMargin) {
-      scrollbox.scrollBy(relativeY - topMargin);
-    }
+    revealCard(scrollbox, getReplyCardId(selectedReply.id));
   }, [selectedReplyIndex, repliesMode, replies]);
 
   // Trigger load more when approaching the end of replies list
   useEffect(() => {
     if (
+      !focused ||
       !repliesMode ||
+      !!repliesError ||
       loadingMoreReplies ||
       !hasMoreReplies ||
       replies.length === 0
@@ -289,6 +247,8 @@ export function PostDetailScreen({
       loadMoreReplies();
     }
   }, [
+    focused,
+    repliesError,
     selectedReplyIndex,
     replies.length,
     loadingMoreReplies,
@@ -334,23 +294,14 @@ export function PostDetailScreen({
     };
   }, [currentLink]);
 
-  // Handle media preview (i key) - opens slideshow for photos, browser for videos
-  const handlePreview = useCallback(async () => {
-    if (!hasMedia || !tweet.media) return;
-    setStatusMessage("Opening...");
-
-    // previewAllMedia handles both single and multiple items, plus videos
-    const result = await previewAllMedia(tweet.media, tweet.id);
-    setStatusMessage(result.success ? result.message : result.error);
-  }, [hasMedia, tweet.media, tweet.id]);
-
   // Handle media download (d key) - downloads all media
   const handleDownload = useCallback(async () => {
-    if (!tweet.media || tweet.media.length === 0) return;
+    const media = mediaForPost(tweet);
+    if (!media.length) return;
     setStatusMessage("Downloading...");
-    const result = await downloadAllMedia(tweet.media, tweet.id);
+    const result = await downloadAllMedia(media, tweet.id);
     setStatusMessage(result.success ? result.message : result.error);
-  }, [tweet.media, tweet.id]);
+  }, [tweet]);
 
   // Handle mention profile navigation (Enter key when mention is selected)
   const handleMentionProfile = useCallback(() => {
@@ -432,9 +383,7 @@ export function PostDetailScreen({
     [onBookmark]
   );
 
-  useKeyboard((key) => {
-    if (!focused) return;
-
+  useFocusedKeyboard(focused, (key) => {
     // Handle mentions mode navigation
     if (mentionsMode && hasMentions) {
       // Exit mentions mode with escape or h
@@ -580,10 +529,7 @@ export function PostDetailScreen({
         onProfileOpen?.(tweet.author.username);
         break;
       case "i":
-        // Preview media (slideshow for multiple photos, browser for videos)
-        if (hasMedia) {
-          handlePreview();
-        }
+        viewPost(repliesMode ? (replies[selectedReplyIndex] ?? tweet) : tweet);
         break;
       case "d":
         // Download media
@@ -592,8 +538,10 @@ export function PostDetailScreen({
         }
         break;
       case "r":
-        // Toggle replies mode if there are replies
-        if (hasReplies) {
+        if (repliesError) {
+          if (hasReplies && hasMoreReplies) loadMoreReplies();
+          else refreshReplies();
+        } else if (hasReplies) {
           setRepliesMode((prev) => {
             if (!prev) {
               // Entering replies mode - reset selection to first reply
@@ -781,40 +729,9 @@ export function PostDetailScreen({
     </box>
   );
 
-  // Media info section - colored labels like bird-tui
   const mediaContent = hasMedia ? (
-    <box style={{ marginTop: 1, paddingLeft: 1, paddingRight: 1 }}>
-      <box style={{ flexDirection: "row", flexWrap: "wrap" }}>
-        {tweet.media?.map((item, idx) => {
-          const dims =
-            item.width && item.height ? ` (${item.width}x${item.height})` : "";
-          const typeLabel =
-            item.type === "photo"
-              ? "Image"
-              : item.type === "video"
-                ? "Video"
-                : "GIF";
-          const typeColor =
-            item.type === "photo"
-              ? colors.warning
-              : item.type === "video"
-                ? colors.warning
-                : colors.success;
-          return (
-            <text key={item.id} fg={typeColor}>
-              • {typeLabel}
-              {mediaCount > 1 ? ` ${idx + 1}` : ""}
-              {dims}
-              {"  "}
-            </text>
-          );
-        })}
-        <text fg={colors.dim}>(</text>
-        <text fg={colors.primary}>i</text>
-        <text fg={colors.dim}> view, </text>
-        <text fg={colors.primary}>d</text>
-        <text fg={colors.dim}> download)</text>
-      </box>
+    <box paddingX={1}>
+      <PostMedia post={tweet} mode="detail" />
     </box>
   ) : null;
 
@@ -1011,10 +928,13 @@ export function PostDetailScreen({
               </box>
             )}
           </box>
-        ) : (
-          <box>
-            <text fg={colors.dim}>No replies yet</text>
-          </box>
+        ) : !repliesError ? (
+          <text fg={colors.dim}>No replies yet</text>
+        ) : null}
+        {repliesError && (
+          <text fg={colors.error}>
+            Could not load replies. Press r to retry.
+          </text>
         )}
       </box>
     </box>
@@ -1066,7 +986,11 @@ export function PostDetailScreen({
       label: mentionCount === 1 ? "@profile" : "mentions",
       show: hasMentions && !mentionsMode,
     },
-    { key: "r", label: "replies", show: hasReplies && !repliesMode },
+    {
+      key: "r",
+      label: repliesError ? "retry replies" : "replies",
+      show: !!repliesError || (hasReplies && !repliesMode),
+    },
     {
       key: "o",
       label: linkCount === 1 ? "link" : "links",
@@ -1105,11 +1029,11 @@ export function PostDetailScreen({
         {parentContent}
         {annotationContent}
         {authorContent}
-        {postContent}
+        {tweet.text ? postContent : null}
         {truncationIndicator}
         {quotedContent}
-        {statsContent}
         {mediaContent}
+        {statsContent}
         {linksContent}
         {mentionsContent}
         {repliesContent}

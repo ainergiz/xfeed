@@ -4,7 +4,6 @@
  * Supports viewing all bookmarks or a specific folder.
  */
 
-import { useKeyboard } from "@opentui/react";
 import { useEffect, useState } from "react";
 
 import type { XClient } from "@/api/client";
@@ -14,6 +13,7 @@ import type { TweetActionState } from "@/hooks/useActions";
 import { ErrorBanner } from "@/components/ErrorBanner";
 import { PostList } from "@/components/PostList";
 import { useBookmarksQuery } from "@/experiments";
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 import { colors } from "@/lib/colors";
 
 interface BookmarksScreenProps {
@@ -121,9 +121,7 @@ export function BookmarksScreen({
   }, [hasNextPage, onHasMoreChange]);
 
   // Handle keyboard shortcuts
-  useKeyboard((key) => {
-    if (!focused) return;
-
+  useFocusedKeyboard(focused, (key) => {
     if (key.name === "r") {
       refresh();
       setRefreshKey((k) => k + 1);

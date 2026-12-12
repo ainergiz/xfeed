@@ -6,7 +6,6 @@
  * - Shows "Refresh for new posts" banner after 5 minutes
  */
 
-import { useKeyboard } from "@opentui/react";
 import { useEffect, useRef, useState } from "react";
 
 import type { XClient } from "@/api/client";
@@ -16,6 +15,7 @@ import type { TweetActionState } from "@/hooks/useActions";
 import { ErrorBanner } from "@/components/ErrorBanner";
 import { PostList } from "@/components/PostList";
 import { usePreferences } from "@/contexts/PreferencesContext";
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 import { colors } from "@/lib/colors";
 
 import { type TimelineTab, useTimelineQuery } from "./use-timeline-query";
@@ -148,9 +148,7 @@ export function TimelineScreenExperimental({
   }, [isLoading, onInitialLoadComplete]);
 
   // Handle keyboard shortcuts
-  useKeyboard((key) => {
-    if (!focused) return;
-
+  useFocusedKeyboard(focused, (key) => {
     switch (key.name) {
       case "1":
         setTab("for_you");

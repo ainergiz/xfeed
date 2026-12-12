@@ -4,18 +4,15 @@
 
 import type { MouseEvent } from "@opentui/core";
 
-import { useRef, useState } from "react";
+import { useRef, useState, useMemo } from "react";
 
 import type { TweetData } from "@/api/types";
 
+import { useTerminalSize } from "@/contexts/FeedProvider";
 import { colors } from "@/lib/colors";
-import {
-  formatCount,
-  formatRelativeTime,
-  isTruncated,
-  truncateText,
-} from "@/lib/format";
+import { formatCount, formatRelativeTime, previewText } from "@/lib/format";
 
+import { PostMedia } from "./PostMedia";
 import { QuotedPostCard } from "./QuotedPostCard";
 import { ReplyPreviewCard } from "./ReplyPreviewCard";
 
@@ -39,6 +36,8 @@ function stripLeadingMention(text: string, username: string): string {
 interface PostCardProps {
   post: TweetData;
   isSelected: boolean;
+  readOnly?: boolean;
+  expanded?: boolean;
   id?: string;
   /** Whether the tweet is liked by the current user */
   isLiked?: boolean;
@@ -74,6 +73,8 @@ const NOTE_INDICATOR = "+"; // Simple plus sign for "has note"
 export function PostCard({
   post,
   isSelected,
+  readOnly,
+  expanded,
   id,
   isLiked,
   isBookmarked,
@@ -180,10 +181,16 @@ export function PostCard({
   const textToDisplay = parentAuthorUsername
     ? stripLeadingMention(post.text, parentAuthorUsername)
     : post.text;
-  const displayText = truncateText(textToDisplay, MAX_TEXT_LINES);
-  const showShowMore = isTruncated(textToDisplay, MAX_TEXT_LINES);
+  const { width } = useTerminalSize();
+  const displayText = useMemo(
+    () =>
+      expanded
+        ? textToDisplay
+        : previewText(textToDisplay, width - 6, MAX_TEXT_LINES),
+    [expanded, textToDisplay, width]
+  );
+  const showShowMore = displayText !== textToDisplay;
   const timeAgo = formatRelativeTime(post.createdAt);
-  const hasMedia = post.media && post.media.length > 0;
 
   return (
     <box
@@ -211,12 +218,22 @@ export function PostCard({
         ) : null}
       </box>
 
-      {/* Post text */}
-      <box style={{ marginTop: 1, paddingLeft: 2, flexDirection: "column" }}>
-        <text fg="#ffffff" selectable selectionBg="#264F78">
-          {displayText}
+      {post.repostedBy && (
+        <text fg={colors.muted}>
+          {" "}
+          ↻ Reposted by @{post.repostedBy.username}
         </text>
+      )}
+      <box style={{ paddingLeft: 2, flexDirection: "column" }}>
+        {displayText && (
+          <box marginTop={1}>
+            <text fg="#ffffff" selectable selectionBg="#264F78">
+              {displayText}
+            </text>
+          </box>
+        )}
         {showShowMore && <text fg={colors.primary}>[Show more]</text>}
+        <PostMedia post={post} mode={expanded ? "detail" : "feed"} />
       </box>
 
       {/* Quoted tweet (if present) */}
@@ -233,74 +250,46 @@ export function PostCard({
           {formatCount(post.retweetCount)} reposts {"  "}
           {formatCount(post.likeCount)} likes
         </text>
-        {/* Like indicator - always visible, filled/empty based on state */}
-        <text
-          onMouse={handleLikeMouse}
-          onMouseOver={() => setIsLikeHovered(true)}
-          onMouseOut={() => setIsLikeHovered(false)}
-          fg={
-            isJustLiked
-              ? colors.success // Bright green flash
-              : isLikeHovered
-                ? colors.liked // Red on hover (preview the liked state)
-                : isLiked
-                  ? colors.liked // Red when liked
-                  : colors.actionInactive // Muted when not liked
-          }
-        >
-          {"  "}
-          {isLiked ? HEART_FILLED : <b>{HEART_EMPTY}</b>}
-        </text>
-        {/* Bookmark indicator - always visible, filled/empty based on state */}
-        <text
-          onMouse={handleBookmarkMouse}
-          onMouseOver={() => setIsBookmarkHovered(true)}
-          onMouseOut={() => setIsBookmarkHovered(false)}
-          fg={
-            isJustBookmarked
-              ? colors.success // Bright green flash
-              : isBookmarkHovered
-                ? colors.bookmarked // Blue on hover (preview the bookmarked state)
-                : isBookmarked
-                  ? colors.bookmarked // Blue when bookmarked
-                  : colors.actionInactive // Muted when not bookmarked
-          }
-        >
-          {"  "}
-          {isBookmarked ? FLAG_FILLED : <b>{FLAG_EMPTY}</b>}
-        </text>
+        {!readOnly && (
+          <>
+            <text
+              onMouse={handleLikeMouse}
+              onMouseOver={() => setIsLikeHovered(true)}
+              onMouseOut={() => setIsLikeHovered(false)}
+              fg={
+                isJustLiked
+                  ? colors.success // Bright green flash
+                  : isLikeHovered
+                    ? colors.liked // Red on hover (preview the liked state)
+                    : isLiked
+                      ? colors.liked // Red when liked
+                      : colors.actionInactive // Muted when not liked
+              }
+            >
+              {"  "}
+              {isLiked ? HEART_FILLED : <b>{HEART_EMPTY}</b>}
+            </text>
+            {/* Bookmark indicator - always visible, filled/empty based on state */}
+            <text
+              onMouse={handleBookmarkMouse}
+              onMouseOver={() => setIsBookmarkHovered(true)}
+              onMouseOut={() => setIsBookmarkHovered(false)}
+              fg={
+                isJustBookmarked
+                  ? colors.success // Bright green flash
+                  : isBookmarkHovered
+                    ? colors.bookmarked // Blue on hover (preview the bookmarked state)
+                    : isBookmarked
+                      ? colors.bookmarked // Blue when bookmarked
+                      : colors.actionInactive // Muted when not bookmarked
+              }
+            >
+              {"  "}
+              {isBookmarked ? FLAG_FILLED : <b>{FLAG_EMPTY}</b>}
+            </text>
+          </>
+        )}
       </box>
-
-      {/* Media indicators - colored labels */}
-      {hasMedia && (
-        <box style={{ flexDirection: "row", marginTop: 1, paddingLeft: 2 }}>
-          {post.media?.map((item) => {
-            const dims =
-              item.width && item.height
-                ? ` (${item.width}x${item.height})`
-                : "";
-            const typeLabel =
-              item.type === "photo"
-                ? "Image"
-                : item.type === "video"
-                  ? "Video"
-                  : "GIF";
-            const typeColor =
-              item.type === "photo"
-                ? colors.warning
-                : item.type === "video"
-                  ? colors.warning
-                  : colors.success;
-            return (
-              <text key={item.id} fg={typeColor}>
-                • {typeLabel}
-                {dims}
-                {"  "}
-              </text>
-            );
-          })}
-        </box>
-      )}
 
       {/* Nested reply preview (if present) */}
       {post.nestedReplyPreview && (

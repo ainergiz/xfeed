@@ -1,92 +1,69 @@
-# Keybindings Reference
+# Keyboard reference
 
-This document lists all available keyboard shortcuts in xfeed.
+Use `.` to hide or restore the shortcut bar. Press `q` to quit from a main screen.
 
-## Global Navigation
-
-| Key | Action |
-|-----|--------|
-| `j` / `↓` | Move down in list |
-| `k` / `↑` | Move up in list |
-| `g` | Go to top of list |
-| `G` | Go to bottom of list |
-| `Enter` / `u` | Select/open item |
-| `h` / `Esc` / `Backspace` | Go back |
-| `.` | Toggle footer visibility |
-| `q` | Quit application |
-
-## Timeline / Post List
+## Feed and public previews
 
 | Key | Action |
-|-----|--------|
-| `l` | Like/unlike tweet |
-| `b` | Bookmark/unbookmark tweet |
-| `r` | Refresh timeline |
+| --- | --- |
+| `j` / `↓`, `k` / `↑` | Select the next or previous post |
+| `Home` / `End` | Jump to the first or last post |
+| `Enter` / `u` | Read the selected post |
+| `i` | Open the selected post’s media, or its quote’s media if the post has none |
+| `h` / `Esc` / `Backspace` | Return from a post |
 
-## Post Detail View
+In a public preview, `q` exits and `Esc` exits from the list. Public previews are read-only. The remaining account commands apply to signed-in sessions.
 
-| Key | Action |
-|-----|--------|
-| `e` | Expand/collapse full text |
-| `o` | Open link in browser |
-| `x` | Open tweet on x.com |
-| `p` | Open author's profile |
-| `m` | Preview media (Quick Look on macOS) |
-| `d` | Download media |
-| `l` | Like/unlike tweet |
-| `b` | Bookmark tweet |
+## Image viewer
 
-## Profile Screen
-
-### Display Data
-The profile screen shows:
-- **Header**: Name, verification badge, @username
-- **Bio**: User's description/bio text
-- **Metadata row**: Location, website domain, join date (when available)
-- **Stats**: Follower and following counts
-- **Tweets**: User's recent tweets
-
-### Keybindings
+Click a thumbnail to open that attachment. The feed displays the first four thumbnails, and the viewer includes the entire gallery. Attachments marked sensitive require an explicit preview.
 
 | Key | Action |
-|-----|--------|
-| `a` | Open **a**vatar/profile photo (Quick Look on macOS) |
-| `v` | **V**iew banner image (Quick Look on macOS) |
-| `w` | Open **w**ebsite in browser |
-| `x` | Open profile on **x**.com |
-| `l` | Like selected tweet |
-| `b` | Bookmark selected tweet |
-| `r` | Refresh profile and tweets |
-| `h` / `Esc` | Go back |
+| --- | --- |
+| `→`, `↓`, `j`, `l` | Next image, wrapping at the end |
+| `←`, `↑`, `k`, `h` | Previous image |
+| `a` | Toggle the full image description when the author supplied one |
+| `j` / `k` | Scroll while reading a description |
+| `r` | Retry the current image |
+| `o` | Open externally. Photos use Quick Look on macOS and the default browser on Linux. Videos and GIFs open in a browser. |
+| `d` | Save this attachment to `~/Downloads/xfeed/` |
+| `Esc` | Close the description or viewer |
+| `q`, `i`, `Backspace` | Close the viewer |
 
-### Conditional Keybindings
-Some keybindings only appear in the footer when the data is available:
-- `a` (avatar) - only shown if profile has an image
-- `v` (banner) - only shown if profile has a banner
-- `w` (web) - only shown if user has a website set
-
-## Bookmarks Screen
+## Main screens
 
 | Key | Action |
-|-----|--------|
-| `f` | Select bookmark folder |
-| `r` | Refresh bookmarks |
+| --- | --- |
+| `Tab` / `Shift+Tab` | Next or previous main screen |
+| `1` / `2` | For You or Following on the timeline |
+| `r` | Refresh the current view |
+| `p` | Open your profile |
+| `g` | Go to a post or profile by URL |
+| `l` / `b` | Toggle like or bookmark on a selected post |
+| `Esc` | Return to the timeline, or show exit options on the timeline |
 
-## Notifications Screen
+## Post detail
 
 | Key | Action |
-|-----|--------|
-| `r` | Refresh notifications |
+| --- | --- |
+| `i` / `d` | View media or download all attachments on this post |
+| `e` | Expand or collapse long text |
+| `o` | Open an external link or choose among links |
+| `x` | Open this post on X |
+| `p` / `m` | Author profile or mentioned accounts |
+| `r` | Navigate replies. Press `i` to view the selected reply’s media. |
+| `t` | Open the thread |
+| `g` / `u` | Parent post or quoted post |
+| `l` / `b` | Toggle like or bookmark |
+| `a` / `f` | Edit a bookmarked post’s note or move it to a folder |
 
----
+## Profiles and bookmarks
 
-## Platform Notes
-
-### macOS
-- Media preview uses Quick Look (`qlmanage`)
-- Images download and preview in a floating window
-- Press `Space` or `Esc` to close Quick Look
-
-### Linux
-- Media preview opens in default browser
-- Downloads save to `~/Downloads/xfeed/`
+| Screen | Key | Action |
+| --- | --- | --- |
+| Profile | `←` / `→` | Switch profile tabs |
+| Profile | `a` / `v` | View profile photo or banner in the terminal |
+| Profile | `w` / `x` | Open the linked website or profile on X |
+| Bookmarks | `f` | Select a folder |
+| Bookmarks | `n`, `e`, `D` | Create, rename, or delete a folder |
+| Bookmarks | `a` | Add or edit a note |

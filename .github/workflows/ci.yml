@@ -21,6 +21,14 @@ jobs:
           bun-version: latest
       - run: bun install --frozen-lockfile
       - run: bun run test
+      - name: Install and run the packed CLI outside the checkout
+        run: |
+          bun pm pack --filename "$RUNNER_TEMP/xfeed.tgz"
+          cd "$(mktemp -d)"
+          echo '{"name":"xfeed-install-test","private":true}' > package.json
+          bun add "$RUNNER_TEMP/xfeed.tgz"
+          ./node_modules/.bin/xfeed --version
+          ./node_modules/.bin/xfeed --help | grep -F -- '--preview'
 
   typecheck:
     name: Typecheck

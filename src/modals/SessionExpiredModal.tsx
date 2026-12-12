@@ -2,11 +2,12 @@
  * SessionExpiredContent - Dialog content for expired session notification
  *
  * Terminal state - displays message and quits app on any key press.
- * Uses @opentui-ui/dialog for async dialog management.
+ * Uses the shared dialog provider.
  */
 
-import { useDialogKeyboard, type AlertContext } from "@opentui-ui/dialog/react";
 import { useRenderer } from "@opentui/react";
+
+import { useDialogKeyboard, type AlertContext } from "@/contexts/DialogContext";
 
 // Dialog colors (Catppuccin-inspired)
 const dialogColors = {

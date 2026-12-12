@@ -5,6 +5,8 @@
 
 import type { XCookies } from "@/auth/cookies";
 
+import type { MediaEntity } from "./media";
+
 /**
  * Result of a tweet creation operation
  */
@@ -39,6 +41,10 @@ export interface MediaItem {
   type: "photo" | "video" | "animated_gif";
   /** Direct URL to the media (for photos, this is the display URL) */
   url: string;
+  /** Image description supplied by the author. */
+  altText?: string;
+  /** Do not automatically load sensitive media. */
+  sensitive?: boolean;
   /** Width in pixels */
   width?: number;
   /** Height in pixels */
@@ -94,6 +100,7 @@ export interface TweetData {
   id: string;
   text: string;
   author: TweetAuthor;
+  repostedBy?: TweetAuthor;
   authorId?: string;
   createdAt?: string;
   replyCount?: number;
@@ -105,6 +112,8 @@ export interface TweetData {
   quotedTweet?: TweetData;
   /** Media attachments (photos, videos, GIFs) */
   media?: MediaItem[];
+  /** Covers and attachments marked sensitive require explicit viewing. */
+  possiblySensitive?: boolean;
   /** URL entities parsed from tweet text */
   urls?: UrlEntity[];
   /** @mention entities parsed from tweet text */
@@ -230,14 +239,40 @@ export interface XClientOptions {
   onSessionExpired?: () => void;
 }
 
+interface UrlEntityWire {
+  url: string;
+  expanded_url: string;
+  display_url: string;
+  indices: [number, number];
+}
+
+interface MentionEntityWire {
+  screen_name: string;
+  name?: string;
+  id_str?: string;
+  indices: [number, number];
+}
+
 /**
  * Internal GraphQL tweet result structure from X API responses
  */
 export interface GraphqlTweetResult {
   __typename?: string;
   rest_id?: string;
+  details?: { full_text?: string; created_at_ms?: number };
+  counts?: {
+    reply_count?: number;
+    retweet_count?: number;
+    favorite_count?: number;
+  };
+  media_entities2?: MediaEntity[];
+  reply_to_results?: { rest_id?: string };
+  url_entities?: UrlEntityWire[];
+  mention_entities?: MentionEntityWire[];
   legacy?: {
     full_text?: string;
+    possibly_sensitive?: boolean;
+    retweeted_status_result?: { result?: GraphqlTweetResult };
     created_at?: string;
     reply_count?: number;
     retweet_count?: number;
@@ -247,41 +282,11 @@ export interface GraphqlTweetResult {
     favorited?: boolean;
     bookmarked?: boolean;
     entities?: {
-      urls?: Array<{
-        url: string;
-        expanded_url: string;
-        display_url: string;
-        indices: [number, number];
-      }>;
-      media?: Array<{
-        url: string;
-        indices: [number, number];
-      }>;
-      user_mentions?: Array<{
-        screen_name: string;
-        name: string;
-        id_str?: string;
-        indices: [number, number];
-      }>;
+      urls?: UrlEntityWire[];
+      media?: Array<MediaEntity & { url?: string }>;
+      user_mentions?: MentionEntityWire[];
     };
-    extended_entities?: {
-      media?: Array<{
-        id_str?: string;
-        type: "photo" | "video" | "animated_gif";
-        media_url_https: string;
-        original_info?: {
-          width?: number;
-          height?: number;
-        };
-        video_info?: {
-          variants: Array<{
-            bitrate?: number;
-            content_type: string;
-            url: string;
-          }>;
-        };
-      }>;
-    };
+    extended_entities?: { media?: MediaEntity[] };
   };
   core?: {
     user_results?: {
@@ -308,12 +313,7 @@ export interface GraphqlTweetResult {
          * the truncated legacy.full_text, so its indices do not apply here.
          */
         entity_set?: {
-          urls?: Array<{
-            url: string;
-            expanded_url: string;
-            display_url: string;
-            indices: [number, number];
-          }>;
+          urls?: UrlEntityWire[];
         };
         richtext?: { text?: string };
         rich_text?: { text?: string };

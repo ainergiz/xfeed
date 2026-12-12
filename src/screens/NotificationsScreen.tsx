@@ -3,7 +3,6 @@
  * Uses TanStack Query for data fetching with background polling
  */
 
-import { useKeyboard } from "@opentui/react";
 import { useEffect } from "react";
 
 import type { XClient } from "@/api/client";
@@ -12,6 +11,7 @@ import type { NotificationData } from "@/api/types";
 import { ErrorBanner } from "@/components/ErrorBanner";
 import { NotificationList } from "@/components/NotificationList";
 import { useNotificationsQuery } from "@/experiments/use-notifications-query";
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 import { colors } from "@/lib/colors";
 
 interface NotificationsScreenProps {
@@ -79,9 +79,7 @@ export function NotificationsScreen({
   }, [unreadCount, onUnreadCountChange]);
 
   // Handle keyboard shortcuts for refresh
-  useKeyboard((key) => {
-    if (!focused) return;
-
+  useFocusedKeyboard(focused, (key) => {
     if (key.name === "r") {
       refresh();
     }

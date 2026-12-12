@@ -406,6 +406,61 @@ describe("runtime-query-ids", () => {
       expect(result2?.snapshot.ids.CreateTweet).toBe("concurrent123");
     });
 
+    it("resolves current X web modules, ignores unrelated imports and merges partial refreshes", async () => {
+      await writeFile(
+        cachePath,
+        JSON.stringify({
+          fetchedAt: new Date(0).toISOString(),
+          ttlMs: 1000,
+          ids: { HomeTimeline: "keep-me", UserByScreenName: "old" },
+          discovery: { pages: [], bundles: [] },
+        })
+      );
+      const origin = "https://abs.twimg.com/x-web/x-web/";
+      const fetchImpl = mock(async (url: string) => {
+        if (url.startsWith("https://x.com/")) {
+          return new Response(
+            `entryHref="${origin}entry-client-logged-out-aa_b.js"`
+          );
+        }
+        if (url.includes("entry-client")) {
+          return new Response(
+            'import{a}from"./assets/shared_xyz.js"; import "./assets/shared_xyz.js"; import "https://example.org/other.js"; import "../local.js"'
+          );
+        }
+        if (url === origin + "assets/shared_xyz.js") {
+          return new Response(
+            'params:{id:`profile-id`,metadata:{},name:`UserByScreenName`,operationKind:`query`,text:null};import "./assets/no.js"'
+          );
+        }
+        throw new Error("Unexpected import");
+      });
+      store = createRuntimeQueryIdStore({ cachePath, fetchImpl });
+      const result = await store.refresh(["UserByScreenName", "HomeTimeline"]);
+      expect(result?.snapshot.ids).toEqual({
+        HomeTimeline: "keep-me",
+        UserByScreenName: "profile-id",
+      });
+      expect(fetchImpl).toHaveBeenCalledTimes(3);
+      expect(result?.snapshot.discovery.bundles).toContain("shared_xyz.js");
+      expect(JSON.parse(await readFile(cachePath, "utf8")).ids).toEqual(
+        result?.snapshot.ids
+      );
+    });
+
+    it("does not pair fields belonging to two different operations", async () => {
+      const fetchImpl = mock(
+        async (url: string) =>
+          new Response(
+            url.startsWith("https://x.com/")
+              ? '<script src="https://abs.twimg.com/responsive-web/client-web/main.js"></script>'
+              : '{queryId:"wrong"},{operationName:"HomeTimeline"}'
+          )
+      );
+      store = createRuntimeQueryIdStore({ cachePath, fetchImpl });
+      expect(await store.refresh(["HomeTimeline"])).toBeNull();
+    });
+
     it("extracts query IDs with operationName first pattern", async () => {
       const mockFetch = mock((url: string) => {
         if (url.includes("x.com")) {

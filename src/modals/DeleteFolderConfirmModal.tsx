@@ -5,15 +5,15 @@
  * - Enter/y to confirm
  * - Esc/n to cancel
  *
- * Uses @opentui-ui/dialog for async dialog management.
+ * Uses the shared dialog provider.
  */
+
+import { useState } from "react";
 
 import {
   useDialogKeyboard,
   type ConfirmContext,
-} from "@opentui-ui/dialog/react";
-import { useState } from "react";
-
+} from "@/contexts/DialogContext";
 import { colors } from "@/lib/colors";
 
 /** Props for DeleteFolderConfirmContent (used with dialog.confirm) */

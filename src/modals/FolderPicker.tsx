@@ -1,19 +1,19 @@
 /**
  * FolderPicker - Modal component for selecting a bookmark folder
  *
- * Uses @opentui-ui/dialog for async dialog management.
+ * Uses the shared dialog provider.
  * Displays a list of bookmark folders with vim-style navigation.
  * Used for moving bookmarked tweets into folders.
  */
 
-import {
-  useDialogKeyboard,
-  type ChoiceContext,
-} from "@opentui-ui/dialog/react";
 import { useEffect, useState } from "react";
 
 import type { XClient } from "@/api/client";
 
+import {
+  useDialogKeyboard,
+  type ChoiceContext,
+} from "@/contexts/DialogContext";
 import { useBookmarkFolders } from "@/hooks/useBookmarkFolders";
 import { useListNavigation } from "@/hooks/useListNavigation";
 import { colors } from "@/lib/colors";

@@ -19,12 +19,14 @@ export interface TimelinePreferences {
  */
 export interface UserPreferences {
   timeline: TimelinePreferences;
+  media: { inline: boolean };
 }
 
 /**
  * Default preferences - used when file is missing or values are invalid
  */
 export const DEFAULT_PREFERENCES: UserPreferences = {
+  media: { inline: true },
   timeline: {
     default_tab: "for_you",
   },

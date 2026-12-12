@@ -2,60 +2,39 @@
  * Tests for annotations storage layer
  */
 
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { afterAll, beforeEach, describe, expect, it } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
-import {
-  loadAnnotations,
-  saveAnnotations,
-  getAnnotation,
-  setAnnotation,
-  deleteAnnotation,
-  exportAnnotations,
-  type AnnotationsFile,
-} from "./annotations";
-
-// Use a test-specific config directory
-const TEST_CONFIG_DIR = path.join(homedir(), ".config", "xfeed-test");
-const TEST_ANNOTATIONS_PATH = path.join(TEST_CONFIG_DIR, "annotations.json");
-
-// Mock the module paths for testing
-const originalConfigDir = path.join(homedir(), ".config", "xfeed");
-const originalAnnotationsPath = path.join(
-  originalConfigDir,
-  "annotations.json"
-);
+import { createAnnotationStore, type AnnotationsFile } from "./annotations";
 
 describe("annotations storage", () => {
-  // Store original annotations file content if it exists
-  let originalContent: string | null = null;
+  const root = mkdtempSync(path.join(tmpdir(), "xfeed-annotations-"));
+  const configDir = path.join(root, "config");
+  const {
+    loadAnnotations,
+    saveAnnotations,
+    getAnnotation,
+    setAnnotation,
+    deleteAnnotation,
+    exportAnnotations,
+    getAnnotationsPath,
+  } = createAnnotationStore(configDir);
+  const annotationsPath = getAnnotationsPath();
 
   beforeEach(() => {
-    // Backup original file if it exists
-    if (existsSync(originalAnnotationsPath)) {
-      const { readFileSync } = require("node:fs");
-      originalContent = readFileSync(originalAnnotationsPath, "utf-8");
-    }
-    // Clean up any existing test data
-    if (existsSync(originalAnnotationsPath)) {
-      rmSync(originalAnnotationsPath);
-    }
+    rmSync(configDir, { force: true, recursive: true });
   });
 
-  afterEach(() => {
-    // Restore original file if it existed
-    if (originalContent !== null) {
-      if (!existsSync(originalConfigDir)) {
-        mkdirSync(originalConfigDir, { recursive: true });
-      }
-      writeFileSync(originalAnnotationsPath, originalContent);
-    } else if (existsSync(originalAnnotationsPath)) {
-      // Clean up test file if no original existed
-      rmSync(originalAnnotationsPath);
-    }
-    originalContent = null;
+  afterAll(() => {
+    rmSync(root, { force: true, recursive: true });
   });
 
   describe("loadAnnotations", () => {
@@ -77,10 +56,10 @@ describe("annotations storage", () => {
         },
       };
 
-      if (!existsSync(originalConfigDir)) {
-        mkdirSync(originalConfigDir, { recursive: true });
+      if (!existsSync(configDir)) {
+        mkdirSync(configDir, { recursive: true });
       }
-      writeFileSync(originalAnnotationsPath, JSON.stringify(testData));
+      writeFileSync(annotationsPath, JSON.stringify(testData));
 
       const result = loadAnnotations();
       expect(result.version).toBe(1);
@@ -88,10 +67,10 @@ describe("annotations storage", () => {
     });
 
     it("returns empty annotations for corrupt JSON", () => {
-      if (!existsSync(originalConfigDir)) {
-        mkdirSync(originalConfigDir, { recursive: true });
+      if (!existsSync(configDir)) {
+        mkdirSync(configDir, { recursive: true });
       }
-      writeFileSync(originalAnnotationsPath, "not valid json {{{");
+      writeFileSync(annotationsPath, "not valid json {{{");
 
       const result = loadAnnotations();
       expect(result.version).toBe(1);
@@ -99,10 +78,10 @@ describe("annotations storage", () => {
     });
 
     it("returns empty annotations for invalid structure", () => {
-      if (!existsSync(originalConfigDir)) {
-        mkdirSync(originalConfigDir, { recursive: true });
+      if (!existsSync(configDir)) {
+        mkdirSync(configDir, { recursive: true });
       }
-      writeFileSync(originalAnnotationsPath, '"just a string"');
+      writeFileSync(annotationsPath, '"just a string"');
 
       const result = loadAnnotations();
       expect(result.version).toBe(1);
@@ -117,13 +96,10 @@ describe("annotations storage", () => {
         annotations: {},
       };
 
-      // Remove config dir if it exists
-      if (existsSync(originalConfigDir)) {
-        rmSync(originalConfigDir, { recursive: true });
-      }
+      expect(existsSync(configDir)).toBe(false);
 
       saveAnnotations(testData);
-      expect(existsSync(originalAnnotationsPath)).toBe(true);
+      expect(existsSync(annotationsPath)).toBe(true);
     });
 
     it("saves annotations to file", () => {

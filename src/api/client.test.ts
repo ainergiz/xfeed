@@ -520,6 +520,224 @@ describe("XClient", () => {
     });
   });
 
+  describe("current X responses", () => {
+    const tweet = {
+      rest_id: "23",
+      details: { full_text: "New response" },
+      core: {
+        user_results: {
+          result: { core: { screen_name: "webb", name: "Webb" } },
+        },
+      },
+      media_entities2: [
+        { type: "photo", media_url_https: "https://pbs.twimg.com/media/a.jpg" },
+      ],
+    };
+
+    it("accepts a wrapped focal post with partial GraphQL errors", async () => {
+      const client = new XClient({ cookies: validCookies });
+      globalThis.fetch = mock(async () =>
+        mockResponse({
+          data: { tweet_result_by_rest_id: { result: { tweet } } },
+          errors: [{ message: "Related item unavailable" }],
+        })
+      );
+      const result = await client.getTweet("23");
+      expect(result.success).toBe(true);
+      expect(result.tweet?.text).toBe("New response");
+      expect(result.tweet?.media).toHaveLength(1);
+    });
+
+    it("finds all replies and retains nested context in a mixed module", async () => {
+      const client = new XClient({ cookies: validCookies });
+      const reply = (rest_id: string, parent: string) => ({
+        item: {
+          content: {
+            tweet_results: {
+              result: {
+                ...tweet,
+                rest_id,
+                reply_to_results: { rest_id: parent },
+              },
+            },
+          },
+        },
+      });
+      globalThis.fetch = mock(async () =>
+        mockResponse({
+          data: {
+            threaded_conversation_with_injections_v2: {
+              instructions: [
+                {
+                  entries: [
+                    {
+                      content: {
+                        items: [
+                          reply("24", "23"),
+                          reply("25", "24"),
+                          reply("26", "23"),
+                        ],
+                      },
+                    },
+                  ],
+                },
+                {
+                  entry: { content: { cursor_type: "Bottom", value: "more" } },
+                },
+              ],
+            },
+          },
+          errors: [{ message: "Removed reply" }],
+        })
+      );
+      const result = await client.getReplies("23");
+      expect(result.tweets?.map((item) => item.id)).toEqual(["24", "26"]);
+      expect(result.tweets?.[0].nestedReplyPreview?.id).toBe("25");
+      expect(result.nextCursor).toBe("more");
+    });
+
+    it("keeps out-of-order descendants and excludes unrelated posts", async () => {
+      const client = new XClient({ cookies: validCookies });
+      const entries = [
+        ["26", "25"],
+        ["25", "24"],
+        ["20", "other"],
+        ["24", "23"],
+      ].map(([rest_id, parent]) => ({
+        content: {
+          content: {
+            tweet_results: {
+              result: {
+                ...tweet,
+                rest_id,
+                reply_to_results: { rest_id: parent },
+              },
+            },
+          },
+        },
+      }));
+      globalThis.fetch = mock(async () =>
+        mockResponse({
+          data: {
+            threaded_conversation_with_injections_v2: {
+              instructions: [{ entries }],
+            },
+          },
+        })
+      );
+      const result = await client.getThread("23");
+      expect(result.tweets?.map((item) => item.id).sort()).toEqual([
+        "24",
+        "25",
+        "26",
+      ]);
+    });
+
+    it("renders photo posts in legacy and current profile timelines despite a partial error", async () => {
+      const client = new XClient({ cookies: validCookies });
+      const timeline = {
+        timeline: {
+          instructions: [
+            {
+              entry: {
+                content: { content: { tweet_results: { result: tweet } } },
+              },
+            },
+          ],
+        },
+      };
+      for (const [operation, data] of [
+        [
+          "getUserTweets",
+          {
+            user_result_by_screen_name: {
+              result: { profile_user_originals_timeline: timeline },
+            },
+          },
+        ],
+        ["getUserReplies", { user: { result: { timeline_v2: timeline } } }],
+        [
+          "getUserMedia",
+          { user_result_by_rest_id: { result: { timeline_v2: timeline } } },
+        ],
+        ["getUserHighlights", { user: { result: { timeline } } }],
+      ]) {
+        globalThis.fetch = mock(async () =>
+          mockResponse({ data, errors: [{ message: "Extra field missing" }] })
+        );
+        const result = await client[operation]("12");
+        expect(result.tweets?.[0]?.media?.[0]?.type).toBe("photo");
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it("does not repeat a restricted or rate limited profile request", async () => {
+      const client = new XClient({ cookies: validCookies });
+      for (const status of [401, 403, 429]) {
+        globalThis.fetch = mock(async () =>
+          mockResponse("unavailable", { status })
+        );
+        const result = await client.getUserTweets("12");
+        expect(result.success).toBe(false);
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      }
+    });
+
+    it("leaves a valid empty profile empty and reports a missing timeline", async () => {
+      const client = new XClient({ cookies: validCookies });
+      globalThis.fetch = mock(async () =>
+        mockResponse({
+          data: {
+            user: {
+              result: { timeline_v2: { timeline: { instructions: [] } } },
+            },
+          },
+        })
+      );
+      expect((await client.getUserTweets("12")).tweets).toEqual([]);
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      globalThis.fetch = mock(async () => mockResponse({ data: {} }));
+      expect((await client.getBookmarks()).success).toBe(false);
+    });
+
+    it("keeps the current profile's avatar and banner with partial data", async () => {
+      const client = new XClient({ cookies: validCookies });
+      globalThis.fetch = mock(async () =>
+        mockResponse({
+          data: {
+            user_result_by_screen_name: {
+              result: {
+                rest_id: "12",
+                core: { name: "Ada", screen_name: "ada" },
+                avatar: {
+                  image_url:
+                    "https://pbs.twimg.com/profile_images/12/photo_normal.jpg",
+                },
+                banner: {
+                  image_url: "https://pbs.twimg.com/profile_banners/12/123",
+                },
+                relationship_counts: { followers: 10, following: 20 },
+                profile_bio: { description: "Little descriptions" },
+              },
+            },
+          },
+          errors: [{ message: "Extra field missing" }],
+        })
+      );
+      const result = await client.getUserByScreenName("ada");
+      expect(result.user).toMatchObject({
+        id: "12",
+        username: "ada",
+        name: "Ada",
+        followersCount: 10,
+        followingCount: 20,
+        profileImageUrl:
+          "https://pbs.twimg.com/profile_images/12/photo_400x400.jpg",
+        bannerImageUrl: "https://pbs.twimg.com/profile_banners/12/123",
+      });
+    });
+  });
+
   describe("tweet", () => {
     it("posts tweet successfully", async () => {
       const client = new XClient({ cookies: validCookies });
@@ -950,6 +1168,20 @@ describe("XClient", () => {
         expect(result.user?.username).toBe("currentuser");
         expect(result.user?.id).toBe("12345");
       }
+    });
+
+    it("accepts a top-level id_str without rounding it", async () => {
+      const client = new XClient({ cookies: validCookies });
+      globalThis.fetch = mock(async () =>
+        mockResponse({
+          screen_name: "ada",
+          id_str: "1900000000000000031",
+          id: 1900000000000000000,
+        })
+      );
+      const result = await client.getCurrentUser();
+      expect(result.user?.id).toBe("1900000000000000031");
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     });
 
     it("returns user from verify_credentials endpoint", async () => {

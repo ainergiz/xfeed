@@ -1,7 +1,7 @@
 /**
  * FolderNameInputModal - Modal for creating or editing a bookmark folder name
  *
- * Uses @opentui-ui/dialog for async dialog management.
+ * Uses the shared dialog provider.
  * Features:
  * - Max 25 character limit
  * - Enter to submit, Esc to cancel
@@ -9,12 +9,12 @@
  * - Error display on failure
  */
 
+import { useState } from "react";
+
 import {
   useDialogKeyboard,
   type PromptContext,
-} from "@opentui-ui/dialog/react";
-import { useState } from "react";
-
+} from "@/contexts/DialogContext";
 import { colors } from "@/lib/colors";
 
 const MAX_FOLDER_NAME_LENGTH = 25;
@@ -135,8 +135,7 @@ export function FolderNameInputContent({
           onSubmit={() => {
             handleSubmit();
           }}
-          width={30}
-          height={1}
+          width="100%"
           backgroundColor={dialogColors.bgInput}
           textColor={dialogColors.textPrimary}
           placeholderColor={dialogColors.textMuted}

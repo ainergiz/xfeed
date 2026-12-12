@@ -3,7 +3,6 @@
  * Includes error handling with ErrorBanner for rate limits, auth expiry, etc.
  */
 
-import { useKeyboard } from "@opentui/react";
 import { useEffect, useState } from "react";
 
 import type { XClient } from "@/api/client";
@@ -16,6 +15,7 @@ import {
   useTimelineQuery,
   type TimelineTab,
 } from "@/experiments/use-timeline-query";
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 import { colors } from "@/lib/colors";
 
 interface TimelineScreenProps {
@@ -96,9 +96,7 @@ export function TimelineScreen({
   }, [posts.length, onPostCountChange]);
 
   // Handle keyboard shortcuts for tab switching and refresh
-  useKeyboard((key) => {
-    if (!focused) return;
-
+  useFocusedKeyboard(focused, (key) => {
     switch (key.name) {
       case "1":
         setTab("for_you");

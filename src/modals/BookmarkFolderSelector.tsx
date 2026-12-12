@@ -4,18 +4,18 @@
  * Displays "All Bookmarks" followed by user's folders with vim-style navigation.
  * Used for switching between bookmark views.
  *
- * Uses @opentui-ui/dialog for async dialog management.
+ * Uses the shared dialog provider.
  */
 
-import {
-  useDialogKeyboard,
-  type ChoiceContext,
-} from "@opentui-ui/dialog/react";
 import { useEffect, useState } from "react";
 
 import type { XClient } from "@/api/client";
 import type { BookmarkFolder } from "@/api/types";
 
+import {
+  useDialogKeyboard,
+  type ChoiceContext,
+} from "@/contexts/DialogContext";
 import { useBookmarkFolders } from "@/hooks/useBookmarkFolders";
 import { useListNavigation } from "@/hooks/useListNavigation";
 import { colors } from "@/lib/colors";

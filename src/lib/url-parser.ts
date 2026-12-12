@@ -72,6 +72,10 @@ export function parseXUrl(input: string): ParsedUrl {
     return { type: "invalid", error: "No username or tweet ID in URL" };
   }
 
+  // X share links may use /i/status/ID or /i/web/status/ID without a handle.
+  const shared = /^\/i\/(?:web\/)?status\/(\d+)(?:\/|$)/i.exec(url.pathname);
+  if (shared) return { type: "tweet", username: "i", tweetId: shared[1]! };
+
   // Check if first segment is a reserved path
   if (RESERVED_PATHS.has(firstSegment.toLowerCase())) {
     return { type: "invalid", error: `"${firstSegment}" is not a profile` };

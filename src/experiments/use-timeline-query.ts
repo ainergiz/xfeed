@@ -13,6 +13,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { XClient } from "@/api/client";
 import type { ApiError, TweetData } from "@/api/types";
 
+import { nextCursor } from "@/api/timeline";
+
 import { queryKeys } from "./query-client";
 
 export type TimelineTab = "for_you" | "following";
@@ -62,23 +64,11 @@ async function fetchTimelinePage(
   tab: TimelineTab,
   cursor?: string
 ): Promise<TimelinePage> {
-  // Use V2 for initial fetch (returns ApiError), V1 for pagination
-  const result = cursor
-    ? tab === "for_you"
-      ? await client.getHomeTimeline(30, cursor)
-      : await client.getHomeLatestTimeline(30, cursor)
-    : tab === "for_you"
-      ? await client.getHomeTimelineV2(30)
-      : await client.getHomeLatestTimelineV2(30);
-
-  if (!result.success) {
-    // Normalize V1 string errors to ApiError
-    const error: ApiError =
-      typeof result.error === "string"
-        ? { type: "unknown", message: result.error }
-        : result.error;
-    throw error;
-  }
+  const result =
+    tab === "for_you"
+      ? await client.getHomeTimelineV2(30, cursor)
+      : await client.getHomeLatestTimelineV2(30, cursor);
+  if (!result.success) throw result.error;
 
   return {
     tweets: result.tweets,
@@ -131,7 +121,7 @@ export function useTimelineQuery({
     queryFn: async ({ pageParam }) => {
       return fetchTimelinePage(client, tab, pageParam);
     },
-    getNextPageParam: (lastPage) => lastPage.nextCursor,
+    getNextPageParam: nextCursor,
     initialPageParam: undefined as string | undefined,
     staleTime: 0,
   });
@@ -191,7 +181,7 @@ export function useTimelineQuery({
     posts,
     isLoading,
     isFetchingNextPage,
-    hasNextPage: hasNextPage ?? false,
+    hasNextPage: !error && !!hasNextPage,
     error: error as ApiError | null,
     fetchNextPage,
     refresh,

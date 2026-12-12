@@ -17,12 +17,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { XClient } from "@/api/client";
 import type { ApiError, NotificationData } from "@/api/types";
 
+import { nextCursor } from "@/api/timeline";
+
 import { queryKeys } from "./query-client";
 
 // Debug logging to file
 const LOG_FILE = join(homedir(), ".xfeed-notifications.log");
 
 function log(message: string, data?: unknown) {
+  if (process.env.XFEED_DEBUG_NOTIFICATIONS !== "1") return;
   const timestamp = new Date().toISOString();
   const line = data
     ? `[${timestamp}] ${message}: ${JSON.stringify(data)}\n`
@@ -206,7 +209,7 @@ export function useNotificationsQuery({
     queryFn: async ({ pageParam }) => {
       return fetchNotificationsPage(client, pageParam);
     },
-    getNextPageParam: (lastPage) => lastPage.nextCursor,
+    getNextPageParam: nextCursor,
     initialPageParam: undefined as string | undefined,
     staleTime: 0,
   });
@@ -358,7 +361,7 @@ export function useNotificationsQuery({
     unreadCount,
     isLoading,
     isFetchingNextPage,
-    hasNextPage: hasNextPage ?? false,
+    hasNextPage: !error && !!hasNextPage,
     error: error as ApiError | null,
     fetchNextPage,
     refresh,

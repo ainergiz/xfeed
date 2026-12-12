@@ -4,6 +4,7 @@
 
 import type { TweetData } from "@/api/types";
 
+import { PostMedia } from "@/components/PostMedia";
 import { colors } from "@/lib/colors";
 import { truncateText } from "@/lib/format";
 
@@ -33,6 +34,7 @@ export function QuotedPostCard({
         style={{
           flexDirection: "column",
           backgroundColor: QUOTE_BG,
+          flexShrink: 1,
           paddingRight: 1,
         }}
       >
@@ -51,6 +53,7 @@ export function QuotedPostCard({
             {displayText}
           </text>
         </box>
+        <PostMedia post={post} mode="compact" />
       </box>
     </box>
   );

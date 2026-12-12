@@ -59,10 +59,13 @@ async function fetchAncestorChain(
   maxDepth: number
 ): Promise<TweetData[]> {
   const ancestors: TweetData[] = [];
+  const seen = new Set([startTweet.id]);
   let current = startTweet;
   let depth = 0;
 
   while (current.inReplyToStatusId && depth < maxDepth) {
+    if (seen.has(current.inReplyToStatusId)) break;
+    seen.add(current.inReplyToStatusId);
     const result = await client.getTweet(current.inReplyToStatusId);
     if (!result.success || !result.tweet) {
       // Parent might be deleted or inaccessible - stop but don't fail
@@ -101,18 +104,12 @@ async function fetchThread(
  */
 function buildReplyTree(
   tweets: TweetData[],
-  focusedTweetId: string
+  focused: TweetData
 ): ThreadNode | null {
-  // Filter to only replies to our focused tweet (and their children)
-  const relevantTweets = tweets.filter((t) => t.id !== focusedTweetId);
-
-  if (relevantTweets.length === 0) return null;
-
-  // Create a virtual root node for the focused tweet
-  const focusedTweet = tweets.find((t) => t.id === focusedTweetId);
-  if (!focusedTweet) return null;
-
-  return buildThreadTree([focusedTweet, ...relevantTweets], focusedTweetId);
+  const replies = tweets.filter((t) => t.id !== focused.id);
+  // Some detail responses omit the focal post, which is already in the feed.
+  if (!replies.length) return null;
+  return buildThreadTree([focused, ...replies], focused.id);
 }
 
 export function useThreadQuery({
@@ -156,8 +153,8 @@ export function useThreadQuery({
   // Build reply tree from thread data
   const replyTree = useMemo(() => {
     if (threadTweets.length === 0) return null;
-    return buildReplyTree(threadTweets, tweet.id);
-  }, [threadTweets, tweet.id]);
+    return buildReplyTree(threadTweets, tweet);
+  }, [threadTweets, tweet]);
 
   // Extract error messages
   const error = useMemo(() => {

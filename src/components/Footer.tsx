@@ -1,5 +1,4 @@
-import { useTerminalDimensions } from "@opentui/react";
-
+import { useTerminalSize } from "@/contexts/FeedProvider";
 import { colors } from "@/lib/colors";
 
 export type Keybinding = {
@@ -13,6 +12,7 @@ export type Keybinding = {
 
 const DEFAULT_BINDINGS: Keybinding[] = [
   { key: "j/k", label: "nav" },
+  { key: "i", label: "media" },
   { key: "l", label: "like" },
   { key: "b", label: "bookmark" },
   { key: "g", label: "goto" },
@@ -43,7 +43,7 @@ function KeybindingItem({ binding }: { binding: Keybinding }) {
 }
 
 export function Footer({ bindings, visible = true }: FooterProps) {
-  const { width } = useTerminalDimensions();
+  const { width } = useTerminalSize();
 
   if (!visible) {
     return null;
@@ -78,7 +78,7 @@ export function Footer({ bindings, visible = true }: FooterProps) {
           paddingRight: 1,
           flexDirection: "row",
           flexWrap: "wrap",
-          columnGap: 2,
+          columnGap: width < 88 ? 1 : 2,
         }}
       >
         {allBindings.map((b) => (

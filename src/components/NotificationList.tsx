@@ -55,6 +55,7 @@ export function NotificationList({
   const { selectedIndex } = useListNavigation({
     itemCount: notifications.length,
     enabled: focused,
+    gToTop: false,
     onSelect: (index) => {
       const notification = notifications[index];
       if (notification) {
@@ -107,7 +108,13 @@ export function NotificationList({
 
   // Trigger load more when approaching the end of the list
   useEffect(() => {
-    if (!onLoadMore || loadingMore || !hasMore || notifications.length === 0)
+    if (
+      !focused ||
+      !onLoadMore ||
+      loadingMore ||
+      !hasMore ||
+      notifications.length === 0
+    )
       return;
 
     // Load more when within 5 items of the end
@@ -115,7 +122,14 @@ export function NotificationList({
     if (selectedIndex >= notifications.length - threshold) {
       onLoadMore();
     }
-  }, [selectedIndex, notifications.length, onLoadMore, loadingMore, hasMore]);
+  }, [
+    selectedIndex,
+    notifications.length,
+    focused,
+    onLoadMore,
+    loadingMore,
+    hasMore,
+  ]);
 
   if (notifications.length === 0) {
     return (

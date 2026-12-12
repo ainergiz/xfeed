@@ -50,13 +50,20 @@ src/
 ├── app.tsx            # Main OpenTUI app component
 ├── api/               # X GraphQL API (adapted from bird)
 │   ├── client.ts      # XClient class
+│   ├── posts.ts       # Current and legacy X response mapping
+│   ├── media.ts       # Attachment metadata
+│   ├── timeline.ts    # Feed entries, modules and cursors
+│   ├── page.ts        # Initial X page data and canonical post links
+│   ├── public-page.ts # Anonymous previews of public posts and profiles
 │   ├── types.ts       # TweetData, UserData types
 │   ├── query-ids.ts   # GraphQL query ID management
 │   └── actions.ts     # Bookmark, Like mutations
 ├── auth/              # Authentication via browser cookies
 │   ├── cookies.ts     # sweet-cookie integration
 │   └── check.ts       # Auth validation
-├── components/        # OpenTUI React components
+├── components/        # OpenTUI React components and visible media previews
+├── contexts/          # Shared terminal dimensions, preferences, queries and dialogs
+├── modals/            # Media viewer and prompts
 ├── screens/           # Timeline, Bookmarks, Profile views
 ├── hooks/             # React hooks for data fetching
 ├── config/            # TOML config loading
@@ -72,7 +79,7 @@ type Result<T, E = string> = { ok: true; value: T } | { ok: false; error: E }
 
 **OpenTUI JSX**: Uses lowercase intrinsic elements (`<box>`, `<text>`, `<scrollbox>`) - NOT React DOM or Ink components. JSX is configured with `jsxImportSource: "@opentui/react"`.
 
-**X API**: The API layer handles X's undocumented GraphQL API with rotating query IDs. Query IDs are refreshed at runtime when they change.
+**X API**: The API layer is maintained locally. Bird is archived and no checkout is needed. X uses an undocumented GraphQL API with rotating query IDs. Query IDs are refreshed at runtime when they change.
 
 ### Reference Code
 
@@ -84,12 +91,11 @@ bun run sync-context
 
 This reads from `conductor.json` and clones/updates:
 - `opentui/` - OpenTUI framework (core + react)
-- `bird/` - X API client reference implementation
 - `x-client-transaction-id/` - Transaction ID generator for X API mutations (see `docs/x-client-transaction-id.md`)
 
 ## Tech Stack
 
-- **Runtime**: Bun (>= 1.0)
+- **Runtime**: Bun (>= 1.3.14)
 - **TUI Framework**: @opentui/react (NOT Ink)
 - **CLI**: cac
 - **Auth**: @steipete/sweet-cookie (browser cookie extraction)

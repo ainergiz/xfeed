@@ -8,7 +8,8 @@
  * 3. Falls back to baked-in IDs if discovery fails
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 
@@ -23,32 +24,30 @@ const DISCOVERY_PAGES: string[] = [
 ];
 
 const BUNDLE_URL_REGEX =
-  /https:\/\/abs\.twimg\.com\/responsive-web\/client-web(?:-legacy)?\/[A-Za-z0-9.-]+\.js/g;
+  /https:\/\/abs\.twimg\.com\/(?:responsive-web\/client-web(?:-legacy)?|x-web\/x-web(?:\/assets)?)\/[\w.-]+\.js\b/g;
+const MODULE_IMPORT = /\b(?:from|import)\s*["']\.\/(assets\/[\w-]+\.js)["']/g;
 const QUERY_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
+const MAX_BUNDLES = 32;
 
+// Legacy X exports and current Relay request descriptors. Keep paired
+// fields within one object so adjacent operations never exchange IDs.
 const OPERATION_PATTERNS = [
   {
     regex:
-      /e\.exports=\{queryId\s*:\s*["']([^"']+)["']\s*,\s*operationName\s*:\s*["']([^"']+)["']/gs,
+      /\bqueryId["']?\s*[:=]\s*["'`]([\w-]+)["'`][^{};]{0,512}?\boperationName["']?\s*[:=]\s*["'`](\w+)["'`]/g,
     operationGroup: 2,
     queryIdGroup: 1,
   },
   {
     regex:
-      /e\.exports=\{operationName\s*:\s*["']([^"']+)["']\s*,\s*queryId\s*:\s*["']([^"']+)["']/gs,
+      /\boperationName["']?\s*[:=]\s*["'`](\w+)["'`][^{};]{0,512}?\bqueryId["']?\s*[:=]\s*["'`]([\w-]+)["'`]/g,
     operationGroup: 1,
     queryIdGroup: 2,
   },
   {
     regex:
-      /operationName\s*[:=]\s*["']([^"']+)["'](.{0,4000}?)queryId\s*[:=]\s*["']([^"']+)["']/gs,
-    operationGroup: 1,
-    queryIdGroup: 3,
-  },
-  {
-    regex:
-      /queryId\s*[:=]\s*["']([^"']+)["'](.{0,4000}?)operationName\s*[:=]\s*["']([^"']+)["']/gs,
-    operationGroup: 3,
+      /\bparams\s*:\s*\{\s*id\s*:\s*["'`]([\w-]+)["'`]\s*,\s*metadata\s*:\s*\{[^{}]{0,512}\}\s*,\s*name\s*:\s*["'`](\w+)["'`]\s*,\s*operationKind\s*:/g,
+    operationGroup: 2,
     queryIdGroup: 1,
   },
 ] as const;
@@ -99,7 +98,11 @@ async function fetchText(
   fetchImpl: typeof fetch,
   url: string
 ): Promise<string> {
-  const response = await fetchImpl(url, { headers: HEADERS });
+  const response = await fetchImpl(url, {
+    headers: HEADERS,
+    credentials: "omit",
+    signal: AbortSignal.timeout(8000),
+  });
   if (!response.ok) {
     const body = await response.text().catch(() => "");
     throw new Error(
@@ -148,7 +151,7 @@ function parseSnapshot(raw: unknown): RuntimeQueryIdSnapshot | null {
 
   const normalizedIds: Record<string, string> = {};
   for (const [key, value] of Object.entries(ids)) {
-    if (typeof value === "string" && value.trim().length > 0) {
+    if (typeof value === "string" && QUERY_ID_REGEX.test(value.trim())) {
       normalizedIds[key] = value.trim();
     }
   }
@@ -180,7 +183,17 @@ async function writeSnapshotToDisk(
   snapshot: RuntimeQueryIdSnapshot
 ): Promise<void> {
   await mkdir(path.dirname(cachePath), { recursive: true });
-  await writeFile(cachePath, `${JSON.stringify(snapshot, null, 2)}\n`, "utf8");
+  const temporary = `${cachePath}.${randomUUID()}.tmp`;
+  try {
+    await writeFile(
+      temporary,
+      `${JSON.stringify(snapshot, null, 2)}\n`,
+      "utf8"
+    );
+    await rename(temporary, cachePath);
+  } finally {
+    await rm(temporary, { force: true });
+  }
 }
 
 async function discoverBundles(fetchImpl: typeof fetch): Promise<string[]> {
@@ -190,7 +203,14 @@ async function discoverBundles(fetchImpl: typeof fetch): Promise<string[]> {
       const html = await fetchText(fetchImpl, page);
       for (const match of html.matchAll(BUNDLE_URL_REGEX)) {
         bundles.add(match[0]);
+        if (bundles.size >= MAX_BUNDLES) return [...bundles];
       }
+      // The current public shell shares one entry module across routes.
+      if (
+        html.includes("https://abs.twimg.com/x-web/x-web/entry-client-") &&
+        bundles.size
+      )
+        break;
     } catch {
       // ignore discovery page failures; other pages often work
     }
@@ -247,8 +267,9 @@ async function fetchAndExtract(
   const discovered = new Map<string, { queryId: string; bundle: string }>();
   const CONCURRENCY = 6;
 
-  for (let i = 0; i < bundleUrls.length; i += CONCURRENCY) {
+  for (let i = 0; i < bundleUrls.length; ) {
     const chunk = bundleUrls.slice(i, i + CONCURRENCY);
+    i += chunk.length;
     await Promise.all(
       chunk.map(async (url) => {
         if (discovered.size === targets.size) {
@@ -258,6 +279,17 @@ async function fetchAndExtract(
         try {
           const js = await fetchText(fetchImpl, url);
           extractOperations(js, label, targets, discovered);
+          // Follow only static, direct imports from the entry module. Do not
+          // execute page code or recursively crawl lazy chunks.
+          if (
+            url.startsWith("https://abs.twimg.com/x-web/x-web/entry-client-")
+          ) {
+            for (const match of js.matchAll(MODULE_IMPORT)) {
+              if (bundleUrls.length >= MAX_BUNDLES) break;
+              const dependency = new URL(match[1]!, url).href;
+              if (!bundleUrls.includes(dependency)) bundleUrls.push(dependency);
+            }
+          }
         } catch {
           // ignore failed bundles
         }
@@ -344,7 +376,8 @@ export function createRuntimeQueryIdStore(
         return current ?? null;
       }
 
-      const ids: Record<string, string> = {};
+      // A partial response must not discard still-working operations.
+      const ids: Record<string, string> = { ...current?.snapshot.ids };
       for (const name of operationNames) {
         const entry = discovered.get(name);
         if (entry?.queryId) {
@@ -362,8 +395,9 @@ export function createRuntimeQueryIdStore(
         },
       };
 
-      await writeSnapshotToDisk(cachePath, snapshot);
       memorySnapshot = snapshot;
+      // Read-only homes should still benefit for the rest of the session.
+      await writeSnapshotToDisk(cachePath, snapshot).catch(() => {});
 
       return getSnapshotInfo();
     })().finally(() => {

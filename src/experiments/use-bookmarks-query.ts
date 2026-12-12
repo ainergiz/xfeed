@@ -14,6 +14,8 @@ import { useCallback, useMemo } from "react";
 import type { XClient } from "@/api/client";
 import type { ApiError, TweetData } from "@/api/types";
 
+import { nextCursor } from "@/api/timeline";
+
 import { queryKeys } from "./query-client";
 
 interface BookmarksPage {
@@ -113,7 +115,7 @@ export function useBookmarksQuery({
     queryFn: async ({ pageParam }) => {
       return fetchBookmarksPage(client, normalizedFolderId, pageParam);
     },
-    getNextPageParam: (lastPage) => lastPage.nextCursor,
+    getNextPageParam: nextCursor,
     initialPageParam: undefined as string | undefined,
     staleTime: 0,
   });
@@ -156,7 +158,7 @@ export function useBookmarksQuery({
     posts,
     isLoading,
     isFetchingNextPage,
-    hasNextPage: hasNextPage ?? false,
+    hasNextPage: !error && !!hasNextPage,
     error: error as ApiError | null,
     fetchNextPage,
     refresh,

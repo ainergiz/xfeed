@@ -1,7 +1,7 @@
 /**
  * UrlInputModal - Modal for pasting an x.com URL to navigate to a tweet or profile
  *
- * Uses @opentui-ui/dialog for async dialog management.
+ * Uses the shared dialog provider.
  * Features:
  * - Parses x.com and twitter.com URLs
  * - Supports tweet URLs (/username/status/id) and profile URLs (/username)
@@ -10,13 +10,12 @@
  * - Error display on failure
  */
 
+import { useState } from "react";
+
 import {
   useDialogKeyboard,
   type PromptContext,
-} from "@opentui-ui/dialog/react";
-import { useAppContext } from "@opentui/react";
-import { useEffect, useState } from "react";
-
+} from "@/contexts/DialogContext";
 import { colors } from "@/lib/colors";
 import { parseXUrl, type ParsedUrl } from "@/lib/url-parser";
 
@@ -61,9 +60,6 @@ export function UrlInputContent({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Get keyHandler for paste event handling
-  const { keyHandler } = useAppContext();
-
   // Handle ESC to dismiss dialog - useDialogKeyboard ensures only topmost dialog responds
   useDialogKeyboard((key) => {
     if (isSubmitting) return;
@@ -72,21 +68,6 @@ export function UrlInputContent({
       dismiss();
     }
   }, dialogId);
-
-  // Handle paste events - Input component doesn't handle paste natively
-  useEffect(() => {
-    if (!keyHandler || isSubmitting) return;
-
-    const handlePaste = (event: { text: string }) => {
-      setValue((prev) => prev + event.text);
-      if (error) setError(null);
-    };
-
-    keyHandler.on("paste", handlePaste);
-    return () => {
-      keyHandler.off("paste", handlePaste);
-    };
-  }, [keyHandler, isSubmitting, error]);
 
   const handleSubmit = async () => {
     const trimmed = value.trim();
@@ -131,7 +112,7 @@ export function UrlInputContent({
   };
 
   return (
-    <box flexDirection="column" width={56}>
+    <box flexDirection="column" width="100%">
       {/* Header */}
       <box
         backgroundColor={dialogColors.bgPanel}
@@ -167,8 +148,7 @@ export function UrlInputContent({
           onSubmit={() => {
             handleSubmit();
           }}
-          width={50}
-          height={1}
+          width="100%"
           backgroundColor={dialogColors.bgInput}
           textColor={dialogColors.textPrimary}
           placeholderColor={dialogColors.textMuted}

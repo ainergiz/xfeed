@@ -14,7 +14,7 @@ let mockImpl = () =>
   });
 
 // Mock the sweet-cookie module - the wrapper calls mockImpl which can be updated
-mock.module("@steipete/sweet-cookie", () => ({
+mock.module("../../vendor/sweet-cookie/dist/index.js", () => ({
   getCookies: () => mockImpl(),
 }));
 

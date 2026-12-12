@@ -4,18 +4,23 @@
 
 import type { ScrollBoxRenderable } from "@opentui/core";
 
-import { useKeyboard } from "@opentui/react";
 import { useEffect, useRef } from "react";
 
 import type { TweetData } from "@/api/types";
 import type { TweetActionState } from "@/hooks/useActions";
 
 import { PostCard } from "@/components/PostCard";
+import { useTerminalSize } from "@/contexts/FeedProvider";
+import { useFocusedKeyboard } from "@/hooks/useFocusedKeyboard";
 import { useListNavigation } from "@/hooks/useListNavigation";
 import { colors } from "@/lib/colors";
+import { revealCard } from "@/lib/scroll";
+import { useMediaViewer } from "@/modals/MediaViewer";
 
 interface PostListProps {
   posts: TweetData[];
+  readOnly?: boolean;
+  gToTop?: boolean;
   focused?: boolean;
   onPostSelect?: (post: TweetData) => void;
   onSelectedIndexChange?: (index: number) => void;
@@ -54,6 +59,8 @@ function getPostCardId(tweetId: string): string {
 
 export function PostList({
   posts,
+  readOnly,
+  gToTop = false,
   focused = false,
   onPostSelect,
   onSelectedIndexChange,
@@ -68,6 +75,8 @@ export function PostList({
   hasMore = true,
   refreshKey,
 }: PostListProps) {
+  const { viewPost } = useMediaViewer();
+  const { width, height } = useTerminalSize();
   const scrollRef = useRef<ScrollBoxRenderable>(null);
   // Save scroll position so we can restore when refocused
   const savedScrollTop = useRef(0);
@@ -80,8 +89,9 @@ export function PostList({
     const scrollbox = scrollRef.current;
     if (!scrollbox) return;
 
-    // Only restore when gaining focus (not losing)
-    if (!wasFocused.current && focused && savedScrollTop.current > 0) {
+    if (wasFocused.current && !focused) {
+      savedScrollTop.current = scrollbox.scrollTop;
+    } else if (!wasFocused.current && focused && savedScrollTop.current > 0) {
       scrollbox.scrollTo(savedScrollTop.current);
     }
 
@@ -91,6 +101,7 @@ export function PostList({
   const { selectedIndex, setSelectedIndex } = useListNavigation({
     itemCount: posts.length,
     enabled: focused,
+    gToTop,
     onSelect: (index) => {
       const post = posts[index];
       if (post) {
@@ -128,13 +139,13 @@ export function PostList({
   }, [selectedIndex, onSelectedIndexChange]);
 
   // Handle like/bookmark/annotate keyboard shortcuts
-  useKeyboard((key) => {
-    if (!focused || posts.length === 0) return;
-
+  useFocusedKeyboard(focused && posts.length > 0, (key) => {
     const currentPost = posts[selectedIndex];
     if (!currentPost) return;
 
-    if (key.name === "l") {
+    if (key.name === "i") {
+      viewPost(currentPost);
+    } else if (key.name === "l") {
       onLike?.(currentPost);
     } else if (key.name === "b") {
       onBookmark?.(currentPost);
@@ -162,59 +173,32 @@ export function PostList({
     const scrollbox = scrollRef.current;
     if (!scrollbox || posts.length === 0) return;
 
-    // Find the selected element by tweet ID
     const selectedPost = posts[selectedIndex];
     if (!selectedPost) return;
-
-    const targetId = getPostCardId(selectedPost.id);
-    const target = scrollbox
-      .getChildren()
-      .find((child) => child.id === targetId);
-    if (!target) return;
-
-    // Calculate the element's position relative to the scrollbox viewport
-    const relativeY = target.y - scrollbox.y;
-    const viewportHeight = scrollbox.viewport.height;
-
-    // Asymmetric scroll margins - selected item biased towards top of viewport
-    // Small top margin (keeps selection near top), large bottom margin (shows more below)
-    const topMargin = Math.max(1, Math.floor(viewportHeight / 10)); // ~10% from top
-    const bottomMargin = Math.max(4, Math.floor(viewportHeight / 3)); // ~33% from bottom
-
-    // First item: always scroll to absolute top
     if (selectedIndex === 0) {
       scrollbox.scrollTo(0);
-      return;
+    } else {
+      revealCard(scrollbox, getPostCardId(selectedPost.id));
     }
-
-    // Last item: always scroll to absolute bottom
-    if (selectedIndex === posts.length - 1) {
-      scrollbox.scrollTo(scrollbox.scrollHeight);
-      return;
-    }
-
-    // If element is too close to bottom, scroll up so it's in upper portion
-    if (relativeY + target.height > viewportHeight - bottomMargin) {
-      scrollbox.scrollBy(
-        relativeY + target.height - viewportHeight + bottomMargin
-      );
-    }
-    // If element is too close to top, scroll down to add small margin
-    else if (relativeY < topMargin) {
-      scrollbox.scrollBy(relativeY - topMargin);
-    }
-  }, [selectedIndex, posts.length]);
+  }, [selectedIndex, posts.length, width, height]);
 
   // Trigger load more when approaching the end of the list
   useEffect(() => {
-    if (!onLoadMore || loadingMore || !hasMore || posts.length === 0) return;
+    if (
+      !focused ||
+      !onLoadMore ||
+      loadingMore ||
+      !hasMore ||
+      posts.length === 0
+    )
+      return;
 
     // Load more when within 5 items of the end
     const threshold = 5;
     if (selectedIndex >= posts.length - threshold) {
       onLoadMore();
     }
-  }, [selectedIndex, posts.length, onLoadMore, loadingMore, hasMore]);
+  }, [selectedIndex, posts.length, focused, onLoadMore, loadingMore, hasMore]);
 
   if (posts.length === 0) {
     return (
@@ -240,6 +224,7 @@ export function PostList({
             key={post.id}
             id={getPostCardId(post.id)}
             post={post}
+            readOnly={readOnly}
             isSelected={index === selectedIndex}
             isLiked={actionState?.liked}
             isBookmarked={actionState?.bookmarked}

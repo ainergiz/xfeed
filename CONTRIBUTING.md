@@ -24,6 +24,8 @@ All pull requests must reference a GitHub issue (e.g., `#123` or `Fixes #123`) i
    bun run start
    ```
 
+To exercise the renderer without a saved login, run `bun run start --preview https://x.com/NASAEarth`. For headless tests, `src/components/Media.test.tsx` uses OpenTUI’s test renderer with a tiny PNG and mocked requests.
+
 ### Reference Repos
 
 Since OpenTUI is a very new library, I strongly suggest cloning reference repos while developing new features. Use the sync-context script to clone them:

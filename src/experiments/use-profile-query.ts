@@ -128,7 +128,11 @@ export function useProfileQuery({
     queryKey: queryKeys.user.tweets(profileData?.id ?? ""),
     queryFn: async () => {
       if (!profileData?.id) return [];
-      const result = await client.getUserTweets(profileData.id, 20);
+      const result = await client.getUserTweets(
+        profileData.id,
+        20,
+        profileData.username
+      );
       if (!result.success) {
         return []; // Still show profile even if tweets fail
       }
